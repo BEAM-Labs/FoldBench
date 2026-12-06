@@ -111,7 +111,8 @@ def reformat_het(structure):
 
 
 
-def dockq(model_path, native_path, model_chains=None, native_chains=None, small_molecule=False, allowed_mismatches=0):
+def dockq(model_path, native_path, model_chains=None, native_chains=None, small_molecule=False, allowed_mismatches=0,
+          chain_mapping=None):
     """
     Calculate the DockQ scores for a predicted structure.
 
@@ -122,9 +123,10 @@ def dockq(model_path, native_path, model_chains=None, native_chains=None, small_
     - native_chains (list): A list of chain IDs in the native structure to consider. If None, all chains will be considered.
     - small_molecule (bool): Whether the structure contains a small molecule ligand. Default is False.
     - allowed_mismatches (int): The maximum number of allowed mismatches between model and native chains. Default is 0.
+    - chain_mapping (dict): Optional fixed reference-to-model chain correspondences.
     """
 
-    initial_mapping = {}
+    initial_mapping = {} if chain_mapping is None else dict(chain_mapping)
 
     model_structure = load_PDB(
         model_path, small_molecule=small_molecule
@@ -143,6 +145,10 @@ def dockq(model_path, native_path, model_chains=None, native_chains=None, small_
         c.id for c in model_structure] if model_chains is None else model_chains
     native_chains = [
         c.id for c in native_structure] if native_chains is None else native_chains
+    if not initial_mapping.keys() <= set(native_chains) or not set(initial_mapping.values()) <= set(model_chains):
+        raise ValueError("Fixed correspondence includes chains outside the scoring selection")
+    if len(set(initial_mapping.values())) != len(initial_mapping):
+        raise ValueError("Fixed correspondence must be one-to-one")
 
     # permute chains and run on a for loop
     best_dockq = -1
@@ -156,13 +162,15 @@ def dockq(model_path, native_path, model_chains=None, native_chains=None, small_
         nc for nc in native_chains if nc not in initial_mapping.keys()
     ]
 
-    chain_clusters, reverse_map = group_chains(
-        model_structure,
-        native_structure,
-        model_chains_to_combo,
-        native_chains_to_combo,
-        allowed_mismatches=allowed_mismatches
-    )
+    chain_clusters, reverse_map = {}, False
+    if native_chains_to_combo:
+        chain_clusters, reverse_map = group_chains(
+            model_structure,
+            native_structure,
+            model_chains_to_combo,
+            native_chains_to_combo,
+            allowed_mismatches=allowed_mismatches
+        )
     chain_maps = get_all_chain_maps(
         chain_clusters,
         initial_mapping,
@@ -197,8 +205,13 @@ def dockq(model_path, native_path, model_chains=None, native_chains=None, small_
                 best_mapping = chain_map
 
     else:
-        best_mapping = next(chain_maps)
+        best_mapping = next(chain_maps, None)
+        if best_mapping is None:
+            return None
         best_result, best_dockq = run_chain_map(best_mapping)
+
+    if not best_result:
+        return None
 
     info = dict()
     info["model"] = model_path.split("/")[-1]
@@ -230,9 +243,7 @@ def process_single_case(args):
     
     native_path = os.path.join(ground_truth_path, f'{pdb_id}.cif')
 
-    result = {
-        **row,
-    }
+    result = {**row, 'lrmsd': None, 'irmsd': None, 'dockq_score': None}
     
     if mode == 'ligand':
         small_molecule = True
@@ -240,18 +251,31 @@ def process_single_case(args):
         small_molecule = False
 
     try:
+        chain_mapping = None
+        if not small_molecule:
+            structure_scores = os.path.join(detail_path, f'{pdb_id}_{seed}_{sample}_structure_ost.json')
+            if os.path.isfile(structure_scores):
+                with open(structure_scores) as handle:
+                    structure_data = json.load(handle)
+                if structure_data.get('status') == 'SUCCESS':
+                    assembly_mapping = structure_data['chain_mapping']
+                    interface = (interface_chain_id_1, interface_chain_id_2)
+                    if any(chain not in assembly_mapping for chain in interface):
+                        return result
+                    chain_mapping = {chain: assembly_mapping[chain] for chain in interface}
         info = dockq(
             model_path=prediction_path,
             native_path=native_path,
             native_chains=[interface_chain_id_1, interface_chain_id_2],
             small_molecule=small_molecule,
-            allowed_mismatches=4
+            allowed_mismatches=4,
+            chain_mapping=chain_mapping,
         )
 
         if info is None:
-            return None
-        else:
-            json.dump(info, open(output_path, 'w'), cls=NumpyEncoder)
+            return result
+        with open(output_path, 'w') as handle:
+            json.dump(info, handle, cls=NumpyEncoder)
 
         
         key = list(info['best_result'].keys())[0]
