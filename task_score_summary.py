@@ -72,36 +72,36 @@ def get_best_rows(df, metric, metric_type):
                 best_rows = df.loc[df.groupby(["pdb_id"])[metric].idxmin()]
     return best_rows
 
-def calculate_success_rate(df, metric, metric_type):
-    """
-    Calculate success rate based on a metric and threshold.
-    
-    Args:
-        df (pd.DataFrame): Input dataframe
-        threshold (float): Threshold value for success
-    Returns:
-        float: Success rate
-    """
+def calculate_success_rate(df, metric, metric_type, expected_targets=None):
+    """Measure success over the requested benchmark targets."""
+    target_columns = ['pdb_id']
+    if {'interface_chain_id_1', 'interface_chain_id_2'} <= set(df.columns):
+        target_columns.extend(('interface_chain_id_1', 'interface_chain_id_2'))
+    if expected_targets is None:
+        expected_targets = len(df[target_columns].drop_duplicates())
+    if not expected_targets:
+        return float('nan')
 
-
-
-    if metric  == 'dockq_score':
-        df=df[df[metric].notna()]
-        best_rows = get_best_rows(df, metric,metric_type)
-
-        success_rate = (len(best_rows[best_rows[metric] >= 0.23])/len(best_rows))*100
-        
-    elif metric == 'rmsd':
-        df=df[df[metric].notna()]
-        best_rows = get_best_rows(df, metric,metric_type)
-        success_rate = (len(best_rows[best_rows[metric] < 2.0])/len(best_rows))*100
+    if metric == 'rmsd_lddt-pli' and 'ligand_success' in df:
+        score = df['ligand_success'].eq(1)
     elif metric == 'rmsd_lddt-pli':
-        df=df[df['rmsd'].notna() & df['lddt-pli'].notna()]
-        # use rmsd to select best by default
-        best_rows = get_best_rows(df, 'rmsd',metric_type)
-        success_rate = (len(best_rows[(best_rows['rmsd']<2.0) & (best_rows['lddt-pli']>0.8)])/len(best_rows))*100
+        score = df['rmsd'].lt(2.0) & df['lddt-pli'].gt(0.8)
+    elif metric == 'dockq_score':
+        score = df[metric].ge(0.23)
+    elif metric == 'rmsd':
+        score = df[metric].lt(2.0)
+    else:
+        raise ValueError(f"Unknown success metric {metric!r}")
 
-    return success_rate
+    if metric_type == 'rank':
+        successes = score.loc[get_best_rows(df, metric, metric_type).index].sum()
+    elif metric == 'rmsd_lddt-pli' and 'ligand_success' not in df:
+        # Preserve the legacy minimum-RMSD selection for pre-pose-aware score files.
+        eligible = df[df['rmsd'].notna() & df['lddt-pli'].notna()]
+        successes = score.loc[get_best_rows(eligible, 'rmsd', metric_type).index].sum()
+    else:
+        successes = df.assign(success=score).groupby(target_columns)['success'].any().sum()
+    return 100 * successes / expected_targets
 
 
 def calculate_score_avg(df, metric, metric_type):
@@ -115,7 +115,8 @@ def calculate_score_avg(df, metric, metric_type):
         float: Success rate
     """
 
-    df=df[df[metric].notna()]
+    if metric_type == 'best':
+        df = df[df[metric].notna()]
     best_rows = get_best_rows(df, metric,metric_type)
     avg_score = best_rows[metric].mean()
 
@@ -162,17 +163,17 @@ def process_csv_files(evaluation_dir,target_dir,output_path,models,targets,metri
                         result_df_dockqv2 = pd.read_csv(result_path_dockqv2)
                         result_df_dockqv2 = change_column_name(result_df_dockqv2)
                         result_df_dockqv2 = find_overlap_sample(result_df_dockqv2,target_df)
-                        results[model][target]['dockq_score_success_rate']  = calculate_success_rate(result_df_dockqv2, 'dockq_score',metric_type)
+                        results[model][target]['dockq_score_success_rate']  = calculate_success_rate(result_df_dockqv2, 'dockq_score',metric_type, expected_targets=len(target_df))
                         results[model][target]['irmsd'] = calculate_score_avg(result_df_dockqv2, 'irmsd',metric_type)
                         results[model][target]['lrmsd'] = calculate_score_avg(result_df_dockqv2, 'lrmsd',metric_type)
                 else:
-                    results[model][target]['dockq_score_success_rate']  = calculate_success_rate(result_df, 'dockq_score',metric_type)
+                    results[model][target]['dockq_score_success_rate']  = calculate_success_rate(result_df, 'dockq_score',metric_type, expected_targets=len(target_df))
                     results[model][target]['irmsd'] = calculate_score_avg(result_df, 'irmsd',metric_type)
                     results[model][target]['lrmsd'] = calculate_score_avg(result_df, 'lrmsd',metric_type)
 
             # Process pl interface: rmsd_lddt-pli success_rate,lddt-lp,lddt-pli
             elif target in ["interface_protein_ligand"]:
-                results[model][target]['rmsd_lddt-pli_success_rate'] = calculate_success_rate(result_df, 'rmsd_lddt-pli',metric_type)
+                results[model][target]['rmsd_lddt-pli_success_rate'] = calculate_success_rate(result_df, 'rmsd_lddt-pli',metric_type, expected_targets=len(target_df))
                 results[model][target]['lddt-lp'] = calculate_score_avg(result_df, 'lddt-lp',metric_type)
                 results[model][target]['lddt-pli'] = calculate_score_avg(result_df, 'lddt-pli',metric_type)
 
