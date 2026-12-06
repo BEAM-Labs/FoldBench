@@ -7,6 +7,7 @@ import os
 from multiprocessing import Pool
 import traceback
 import subprocess
+from urllib.parse import quote
 import numpy as np
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed,TimeoutError
 import pandas as pd
@@ -22,17 +23,6 @@ ost compare-ligand-structures \
 --fault-tolerant \
 --lddt-pli --rmsd \
 -o {output_path}
-"""
-
-OST_COMPARE_STRUCTURE = r"""
-    ost compare-structures \
-        -m {model_file} \
-        -r {reference_file} \
-        -o {output_path} \
-        --fault-tolerant \
-        --min-pep-length 4 \
-        --min-nuc-length 4 \
-        --lddt --rigid-scores --tm-score --dockq \
 """
 
 def get_structure_value(output_path,native_chain_id_1,native_chain_id_2):
@@ -51,13 +41,13 @@ def get_structure_value(output_path,native_chain_id_1,native_chain_id_2):
             data = json.load(f)
         
 
-        for i,interface in enumerate(data['dockq_interfaces']):
+        for i,interface in enumerate(data.get('dockq_interfaces', ())):
             if native_chain_id_1 in interface and native_chain_id_2 in interface:
                 dockq = data['dockq'][i]
                 irmsd = data['irmsd'][i]
                 lrmsd = data['lrmsd'][i]
                 # breakpoint()
-        len_dockq = len(data['dockq'])
+        len_dockq = len(data.get('dockq', ()))
         lddt = data['lddt']
         tm_score = data['tm_score']
         gdt_ts = data['oligo_gdtts']
@@ -100,7 +90,8 @@ def evaluate_structure(
     reference,
     outdir: str,
     executable: str = "/bin/bash",
-    mode = 'ligand' # all, structure, ligand
+    mode='ligand',
+    reference_chain=None,
 ) -> None:
     """Evaluate the structure."""
     if mode == 'ligand':
@@ -115,19 +106,25 @@ def evaluate_structure(
                 executable=executable,
                 capture_output=True,
             )
-    elif mode == 'structure':
-        result = subprocess.run(
-            OST_COMPARE_STRUCTURE.format(
-                model_file=str(pred),
-                reference_file=str(reference),
-                output_path=os.path.join(outdir),
-                ),
-                shell=True,  # noqa: S602
-                check=False,
-                executable=executable,
-                capture_output=True,
-            )
+    elif mode in ('structure', 'monomer'):
+        command = [
+            'ost', 'compare-structures', '-m', str(pred), '-r', str(reference), '-o', str(outdir),
+            '--fault-tolerant', '--min-pep-length', '4', '--min-nuc-length', '4',
+            '--lddt', '--rigid-scores', '--tm-score',
+        ]
+        if mode == 'monomer':
+            command.extend(('--reference-chain', str(reference_chain)))
+        else:
+            command.append('--dockq')
+        result = subprocess.run(command, check=False, capture_output=True)
     return result
+
+def _ost_output_path(detail_path, row, mode):
+    if mode == 'monomer':
+        mode = f"monomer_{quote(str(row['chain_id']), safe='')}"
+    filename = f"{row['pdb_id']}_{row['seed']}_{row['sample']}_{mode}_ost.json"
+    return os.path.join(detail_path, filename)
+
 
 def ost_evaluation(args):
     row, ground_truth_path, detail_path, mode= args
@@ -137,7 +134,7 @@ def ost_evaluation(args):
     sample = row["sample"]
     prediction_path = row["prediction_path"]
 
-    output_path = f'{detail_path}/{pdb_id}_{seed}_{sample}_{mode}_ost.json'
+    output_path = _ost_output_path(detail_path, row, mode)
     if os.path.exists(output_path):
         return "exist"
 
@@ -152,7 +149,8 @@ def ost_evaluation(args):
             pred = prediction_path,
             reference = native_path,
             outdir = output_path,
-            mode = mode
+            mode=mode,
+            reference_chain=row['chain_id'] if mode == 'monomer' else None,
         )
     except BaseException as e:
         print(f"Error when calculating dockq for {pdb_id} with seed {seed} and sample {sample}")
@@ -177,7 +175,7 @@ def ost_get_result(args):
     sample = row["sample"]
     prediction_path = row["prediction_path"]
     
-    output_path = f'{detail_path}/{pdb_id}_{seed}_{sample}_{mode}_ost.json'
+    output_path = _ost_output_path(detail_path, row, mode)
 
     if not os.path.exists(prediction_path):
         print(f"prediction_path is None for {pdb_id} with seed {seed} and sample {sample}")
@@ -196,7 +194,7 @@ def ost_get_result(args):
                 'lddt-lp': lddt_lp,
                 'lddt-pli': lddt_pli,
             })
-        elif mode == 'structure':
+        elif mode in ('structure', 'monomer'):
             dockq_ost,irmsd,lrmsd,len_dockq,lddt,tm_score,gdt_ts,rmsd = get_structure_value(output_path,interface_chain_id_1,interface_chain_id_2)
             result.update({
                 'dockq_score': dockq_ost,
@@ -225,8 +223,10 @@ def eval_by_ost(target_df,target_type,evaluation_dir,ground_truth_dir,max_worker
 
     mode = ''
     
-    if target_type in ["interface_protein_protein","interface_antibody_antigen","interface_protein_peptide","interface_protein_dna","interface_protein_rna","monomer_dna","monomer_rna","monomer_protein"]:
+    if target_type in ["interface_protein_protein","interface_antibody_antigen","interface_protein_peptide","interface_protein_dna","interface_protein_rna"]:
         mode = "structure"
+    elif target_type in ("monomer_dna", "monomer_rna", "monomer_protein"):
+        mode = "monomer"
     elif target_type == "interface_protein_ligand":
         mode = "ligand"
     
