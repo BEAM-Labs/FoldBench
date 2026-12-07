@@ -132,6 +132,8 @@ def process_csv_files(evaluation_dir,target_dir,output_path,models,targets,metri
 
             result_df = pd.read_csv(result_path)
             result_df = change_column_name(result_df)
+            if target == "interface_protein_ligand" and "ligand_success" not in result_df:
+                raise ValueError(f"{result_path} lacks ligand_success. Run the v1.1 evaluator before summarizing.")
 
             target_df = pd.read_csv(target_path)
             target_df = change_column_name(target_df)

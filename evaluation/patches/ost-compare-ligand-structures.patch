@@ -1,0 +1,23 @@
+--- a/ost-compare-ligand-structures
++++ b/ost-compare-ligand-structures
+@@ -417,0 +418,4 @@
++
++def _InconsistentResidueNotation(pair):
++    reference, model = pair
++    return f"{_QualifiedResidueNotation(reference)}-{_QualifiedResidueNotation(model)}"
+@@ -566,2 +570,2 @@
+-                    target_key = out["reference_ligands"][lig_pair[0]]
+-                    model_key = out["model_ligands"][lig_pair[1]]
++                    target_key = out["reference_ligands"][ref_lig_idx]
++                    model_key = out["model_ligands"][mdl_lig_idx]
+@@ -614 +618 @@
+-                                                   "inconsistent_residues": [_QualifiedResidueNotation(r) for r in
++                                                   "inconsistent_residues": [_InconsistentResidueNotation(r) for r in
+@@ -637,2 +641,2 @@
+-                    target_key = out["reference_ligands"][lig_pair[0]]
+-                    model_key = out["model_ligands"][lig_pair[1]]
++                    target_key = out["reference_ligands"][ref_lig_idx]
++                    model_key = out["model_ligands"][mdl_lig_idx]
+@@ -657 +661 @@
+-                                                            "inconsistent_residues": [_QualifiedResidueNotation(r) for r in
++                                                            "inconsistent_residues": [_InconsistentResidueNotation(r) for r in

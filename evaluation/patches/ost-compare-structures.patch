@@ -1,0 +1,19 @@
+--- a/ost-compare-structures
++++ b/ost-compare-structures
+@@ -112,0 +113,4 @@
++        "--reference-chain",
++        help="Restrict the reference to this exact chain ID.")
++
++    parser.add_argument(
+@@ -940,0 +945,8 @@
++        if args.reference_chain is not None:
++            chain = reference.FindChain(args.reference_chain)
++            if not chain.IsValid():
++                raise ValueError(f"Reference chain {args.reference_chain!r} was not found")
++            view = reference.CreateEmptyView()
++            view.AddChain(chain, ost.mol.INCLUDE_ALL)
++            reference = ost.mol.CreateEntityFromView(view, True)
++            reference.SetName(args.reference)
+@@ -951,0 +964,2 @@
++        if args.reference_chain is not None:
++            out["reference_chain"] = args.reference_chain

@@ -122,6 +122,24 @@ conda activate foldbench
 ```
 
 ## ⚙️ Evaluation
+FoldBench v1.1 uses the v1 target tables and OpenStructure 2.8.0. The
+evaluator applies the bundled fixes for ligand-pair output and monomer
+reference-chain selection to local action copies. It requires the pinned
+environment and the system `patch` command. If needed, set `FOLDBENCH_OST`
+to the installed 2.8.0 executable. The evaluator checks the version and
+the original action checksums before preparing the patched actions.
+
+Top-ranked rates use the original first choice and keep the requested
+targets in the denominator. Ligand success requires both cutoffs on one
+reference–prediction pair. Protein–nucleic-acid DockQ uses the OpenStructure
+assembly correspondence, and monomer scores use the chain named in the
+target table.
+
+For 8RPX, the scorer derives the shared A conformation of DNA chains F and G
+from the original FoldBench assembly. The reference hash is checked, the
+derived file goes under `detail/references/`, and revised scores have separate
+detail filenames. Use the `v1.0` release for the original evaluation.
+
 You can use our provided evaluation samples to reproduce the evaluation workflow. The final results will be generated in `examples/summary_table.csv`.
 
 ```bash

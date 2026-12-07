@@ -3,7 +3,7 @@ import os
 import subprocess
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from shlex import quote
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import quote as encode_chain
 
@@ -12,25 +12,9 @@ import pandas as pd
 from scipy.optimize import linear_sum_assignment
 from tqdm import tqdm
 
-OST_COMPARE_LIGAND_STRUCTURE = r"""
-ost compare-ligand-structures \
--m {model_file} \
--r {reference_file} \
---fault-tolerant \
---lddt-pli --rmsd --full-results \
--o {output_path}
-"""
+from .ost28 import ost_command
+from .references import reference_for_scoring, reference_revision
 
-OST_COMPARE_STRUCTURE = r"""
-    ost compare-structures \
-        -m {model_file} \
-        -r {reference_file} \
-        -o {output_path} \
-        --fault-tolerant \
-        --min-pep-length 4 \
-        --min-nuc-length 4 \
-        --lddt --rigid-scores --tm-score --dockq \
-"""
 
 OST_METRICS = {
     "structure": ("dockq_score", "irmsd", "lrmsd", "len_dockq", "lddt", "tm_score", "gdt_ts", "rmsd"),
@@ -139,54 +123,29 @@ def get_ligand_value(output_path, native_chain_id_1, native_chain_id_2, evaluate
     return _ligand_values(data, native_chain_id_2, evaluated_chains)
 
 
-def evaluate_structure(
-    pred,
-    reference,
-    outdir: str,
-    executable: str = "/bin/bash",
-    mode="ligand",
-    reference_chain=None,
-) -> None:
-    """Evaluate the structure."""
-    if mode == 'ligand':
-        result = subprocess.run(
-            OST_COMPARE_LIGAND_STRUCTURE.format(
-                model_file=quote(str(pred)),
-                reference_file=quote(str(reference)),
-                output_path=quote(str(outdir)),
-                ),
-                shell=True,  # noqa: S602
-                check=False,
-                executable=executable,
-                capture_output=True,
-            )
-    elif mode == "monomer":
-        command = [
-            "ost", "compare-structures", "-m", str(pred), "-r", str(reference), "-o", str(outdir),
-            "--fault-tolerant", "--min-pep-length", "4", "--min-nuc-length", "4",
-            "--lddt", "--rigid-scores", "--tm-score", "--reference-chain", str(reference_chain),
-        ]
-        result = subprocess.run(command, check=False, capture_output=True)
+def evaluate_structure(pred, reference, outdir, mode="ligand", reference_chain=None, actions_dir=None, timeout=None):
+    """Calculate the requested metrics with the FoldBench 2.8.0 runtime."""
+    command = ost_command(mode, actions_dir or Path(outdir).parent)
+    command.extend(("-m", str(pred), "-r", str(reference), "-o", str(outdir), "--fault-tolerant"))
+    if mode == "ligand":
+        command.extend(("--lddt-pli", "--rmsd", "--full-results"))
     else:
-        result = subprocess.run(
-            OST_COMPARE_STRUCTURE.format(
-                model_file=quote(str(pred)),
-                reference_file=quote(str(reference)),
-                output_path=quote(str(outdir)),
-                ),
-                shell=True,  # noqa: S602
-                check=False,
-                executable=executable,
-                capture_output=True,
-            )
-    return result
+        command.extend(("--min-pep-length", "4", "--min-nuc-length", "4", "--lddt", "--rigid-scores", "--tm-score"))
+        if mode == "monomer":
+            command.extend(("--reference-chain", str(reference_chain)))
+        else:
+            command.append("--dockq")
+    return subprocess.run(command, check=False, capture_output=True, timeout=timeout)
+
 
 def ost_detail_path(row, detail_path, mode):
     if mode == "ligand":
         mode = "ligand_pairs"
     elif mode == "monomer":
         mode = f"monomer_{encode_chain(str(row['chain_id']), safe='')}"
-    return os.path.join(detail_path, f"{row['pdb_id']}_{row['seed']}_{row['sample']}_{mode}_ost.json")
+    pdb_id = row["pdb_id"]
+    revision = reference_revision(pdb_id)
+    return os.path.join(detail_path, f"{pdb_id}{revision}_{row['seed']}_{row['sample']}_{mode}_ost.json")
 
 
 def has_prediction(path):
@@ -225,21 +184,19 @@ def ost_evaluation(args):
     if complete_ost_detail(output_path, mode):
         return
 
-    native_path = os.path.join(ground_truth_path, f'{pdb_id}.cif')
-    try:
-        with TemporaryDirectory(dir=detail_path) as staging:
-            temporary_output = os.path.join(staging, "ost.json")
-            process = evaluate_structure(
-                prediction_path, native_path, temporary_output, mode=mode,
-                **({"reference_chain": row["chain_id"]} if mode == "monomer" else {}),
-            )
-            if process.returncode != 0 or not complete_ost_detail(temporary_output, mode):
-                print(f"OpenStructure failed for {output_path}: {process.stderr.decode(errors='replace').strip()}")
-                return
-            os.replace(temporary_output, output_path)
-    except OSError:
-        print(f"Error while scoring {output_path}")
-        print(traceback.format_exc())
+    native_path = reference_for_scoring(ground_truth_path, pdb_id, detail_path)
+    with TemporaryDirectory(dir=detail_path) as staging:
+        temporary_output = os.path.join(staging, "ost.json")
+        options = {"mode": mode}
+        if mode != "structure":
+            options["actions_dir"] = detail_path
+        if mode == "monomer":
+            options["reference_chain"] = row["chain_id"]
+        process = evaluate_structure(prediction_path, native_path, temporary_output, **options)
+        if process.returncode != 0 or not complete_ost_detail(temporary_output, mode):
+            print(f"OpenStructure failed for {output_path}: {process.stderr.decode(errors='replace').strip()}")
+            return
+        os.replace(temporary_output, output_path)
 
 def ost_get_result(args, ligand_targets=None):
     row, _, detail_path, mode = args

@@ -18,9 +18,10 @@ import traceback
 import numpy as np
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-from .eval_by_ost import has_prediction
+from .eval_by_ost import has_prediction, ost_detail_path
+from .references import reference_for_scoring, reference_revision
 
-DOCKQ_METRICS = ("lrmsd", "irmsd", "dockq_score")
+DOCKQ_METRICS = ("lrmsd", "irmsd", "dockq_score", "dockq_status")
 
 AMINO_ACIDS = {
     'ALA', 'ARG', 'ASN', 'ASP', 'CYS',
@@ -228,7 +229,7 @@ def dockq(model_path, native_path, model_chains=None, native_chains=None, small_
     return info
 
 
-def process_single_case(args):
+def process_single_case(args, require_assembly_map=False):
     
     row, ground_truth_path, detail_path, mode= args
 
@@ -239,11 +240,12 @@ def process_single_case(args):
     sample = row["sample"]
     prediction_path = row["prediction_path"]
 
-    output_path = f'{detail_path}/{pdb_id}_{seed}_{sample}_{interface_chain_id_1}_{interface_chain_id_2}_{mode}_dockqv2.json'
+    revision = reference_revision(pdb_id)
+    output_path = f'{detail_path}/{pdb_id}{revision}_{seed}_{sample}_{interface_chain_id_1}_{interface_chain_id_2}_{mode}_dockqv2.json'
 
-    native_path = os.path.join(ground_truth_path, f'{pdb_id}.cif')
     result = dict(row, **dict.fromkeys(DOCKQ_METRICS))
     if not has_prediction(prediction_path):
+        result["dockq_status"] = "missing_prediction"
         return result
     
     if mode == 'ligand':
@@ -251,10 +253,11 @@ def process_single_case(args):
     else:
         small_molecule = False
 
+    native_path = reference_for_scoring(ground_truth_path, pdb_id, detail_path)
     try:
         chain_mapping = None
         if not small_molecule:
-            structure_scores = os.path.join(detail_path, f'{pdb_id}_{seed}_{sample}_structure_ost.json')
+            structure_scores = ost_detail_path(row, detail_path, "structure")
             if os.path.isfile(structure_scores):
                 with open(structure_scores) as handle:
                     structure_data = json.load(handle)
@@ -262,8 +265,12 @@ def process_single_case(args):
                     assembly_mapping = structure_data['chain_mapping']
                     interface = (interface_chain_id_1, interface_chain_id_2)
                     if any(chain not in assembly_mapping for chain in interface):
+                        result["dockq_status"] = "unmapped_reference_chain"
                         return result
                     chain_mapping = {chain: assembly_mapping[chain] for chain in interface}
+            if require_assembly_map and chain_mapping is None:
+                result["dockq_status"] = "missing_assembly_mapping"
+                return result
         info = dockq(
             model_path=prediction_path,
             native_path=native_path,
@@ -274,6 +281,7 @@ def process_single_case(args):
         )
 
         if info is None:
+            result["dockq_status"] = "not_evaluable"
             return result
         with open(output_path, 'w') as handle:
             json.dump(info, handle, cls=NumpyEncoder)
@@ -285,7 +293,8 @@ def process_single_case(args):
         result.update({
             'lrmsd': best_result["LRMSD"],
             'irmsd': best_result["iRMSD"],
-            'dockq_score': best_result["DockQ"]
+            'dockq_score': best_result["DockQ"],
+            'dockq_status': "observed",
         })
         
         return result
@@ -293,6 +302,7 @@ def process_single_case(args):
     except Exception:
         print(f"Error when calculating dockq for {pdb_id} with seed {seed} and sample {sample}")
         print(traceback.format_exc())
+        result["dockq_status"] = "scoring_error"
         return result
 
 
@@ -327,7 +337,8 @@ def eval_by_dockqv2(target_df,interface_type,evaluation_dir,ground_truth_dir,max
     results = [None] * len(tasks)
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
         future_to_index = {
-            executor.submit(process_single_case, task): index for index, task in enumerate(tasks)
+            executor.submit(process_single_case, task, require_assembly_map=True): index
+            for index, task in enumerate(tasks)
         }
         for future in tqdm(as_completed(future_to_index), total=len(tasks)):
             results[future_to_index[future]] = future.result()
