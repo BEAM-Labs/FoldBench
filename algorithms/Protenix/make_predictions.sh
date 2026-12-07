@@ -23,8 +23,8 @@ seed=42,66,101,2024,8888
 
 $PYTHON_PATH /algo/Protenix/runner/inference.py \
 --seeds ${seed} \
---dump_dir ${prediction_dir} \
---input_json_path $input_dir/inputs.json \
+--dump_dir "$prediction_dir" \
+--input_json_path "$input_dir/inputs.json" \
 --model.N_cycle ${N_cycle} \
 --sample_diffusion.N_sample ${N_sample} \
 --sample_diffusion.N_step ${N_step}  \

@@ -136,15 +136,27 @@ python evaluate.py \
   --ground_truth_dir ./examples/ground_truths
 
 # Step 2: Aggregate scores and calculate the final success rates/LDDT
-# This summarizes the results for specified models and tasks into a final table
 python task_score_summary.py \
   --evaluation_dir ./examples/outputs/evaluation \
   --target_dir ./examples/targets \
   --output_path ./examples/summary_table.csv \
   --algorithm_names Protenix \
-  --targets interface_protein_ligand interface_protein_dna monomer_protein \
   --metric_type rank
 ```
+
+Both commands default to every supported task CSV in the selected directory.
+Pass the same `--targets` list to both commands to evaluate a subset.
+
+After activating the evaluation environment, `./run.sh Protenix 0` runs
+inference when a prediction manifest is missing and evaluates the resulting
+predictions. It reuses an existing manifest and writes the summary to
+`examples/outputs/summary_table.csv`. Use `./run.sh -r Protenix 0` to regenerate
+that model's predictions and scores. Set `AF3_INPUT_JSON`, `TARGETS_DIR`,
+`GROUND_TRUTH_DIR` and `FOLDBENCH_OUTPUT_DIR` to use a custom dataset.
+Use a fresh output directory when changing the reference files or rescoring
+replacement coordinates, since saved OpenStructure details are keyed by
+assembly, seed and sample. Rebuild the model's Apptainer image after updating
+its bundled inference script.
 
 ### Evaluate more structures
 To evaluate more structures in FoldBench, you'll need to follow these steps:
