@@ -6,7 +6,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from shlex import quote
 from tempfile import TemporaryDirectory
 
+import numpy as np
 import pandas as pd
+from scipy.optimize import linear_sum_assignment
 from tqdm import tqdm
 
 OST_COMPARE_LIGAND_STRUCTURE = r"""
@@ -14,7 +16,7 @@ ost compare-ligand-structures \
 -m {model_file} \
 -r {reference_file} \
 --fault-tolerant \
---lddt-pli --rmsd \
+--lddt-pli --rmsd --full-results \
 -o {output_path}
 """
 
@@ -31,7 +33,7 @@ OST_COMPARE_STRUCTURE = r"""
 
 OST_METRICS = {
     "structure": ("dockq_score", "irmsd", "lrmsd", "len_dockq", "lddt", "tm_score", "gdt_ts", "rmsd"),
-    "ligand": ("rmsd", "lddt-lp", "lddt-pli"),
+    "ligand": ("rmsd", "lddt-lp", "lddt-pli", "ligand_success"),
 }
 
 def get_structure_value(output_path,native_chain_id_1,native_chain_id_2):
@@ -69,35 +71,84 @@ def get_structure_value(output_path,native_chain_id_1,native_chain_id_2):
     finally:
         return dockq,irmsd,lrmsd,len_dockq,lddt,tm_score,gdt_ts,rmsd
 
-def get_ligand_value(output_path,native_chain_id_1,native_chain_id_2):
+def _ligand_pairs(data, metric):
+    expected = {
+        (reference, model)
+        for reference in data['reference_ligands']
+        for model in data['model_ligands']
+    }
+    rows = data[metric]['full_results']
+    pairs = {(entry['reference_ligand'], entry['model_ligand']): entry for entry in rows}
+    if pairs.keys() != expected or len(pairs) != len(rows):
+        raise ValueError(
+            "OpenStructure returned invalid ligand pair identifiers. "
+            "Use an OpenStructure action with corrected --full-results output."
+        )
+    return pairs
 
-    # Load the CSV file
-    rmsd = None
-    lddt_lp = None
-    lddt_pli = None
+
+def _ligand_values(data, target_chain, evaluated_chains=None):
+    chains = tuple(dict.fromkeys(evaluated_chains or (target_chain,)))
+    chain_index = {chain: i for i, chain in enumerate(chains)}
+    model_index = {name: i for i, name in enumerate(data['model_ligands'])}
+    shape = len(chains), len(model_index)
+    index = chain_index[target_chain]
+
+    def evaluated_pairs(metric):
+        return {pair: entry for pair, entry in _ligand_pairs(data, metric).items()
+                if entry['score'] is not None and pair[0].rsplit('.', 2)[0] in chain_index}
+
+    def coordinates(pair):
+        reference, model = pair
+        return chain_index[reference.rsplit('.', 2)[0]], model_index[model]
+
+    def assign(scores, maximize):
+        finite = np.isfinite(scores)
+        scale = max(1, np.abs(scores[finite]).max(initial=0))
+        preference = scores / scale if maximize else -scores / scale
+        weights = np.zeros((shape[0], shape[1] + shape[0]))
+        weights[:, :shape[1]] = np.where(finite, 2 * shape[0] + 1 + preference, -np.inf)
+        rows, columns = linear_sum_assignment(weights, maximize=True)
+        return {row: column for row, column in zip(rows, columns) if column < shape[1]}
+
+    def assigned_entry(pairs, maximize):
+        scores = np.full(shape, np.nan)
+        entries = {}
+        direction = 1 if maximize else -1
+        for pair, entry in pairs.items():
+            cell = coordinates(pair)
+            score = entry['score']
+            if cell not in entries or direction * score > direction * scores[cell]:
+                scores[cell] = score
+                entries[cell] = entry
+        return entries.get((index, assign(scores, maximize).get(index)), {})
+
+    pair_rmsd = evaluated_pairs('rmsd')
+    pair_pli = evaluated_pairs('lddt_pli')
+    rmsd = assigned_entry(pair_rmsd, maximize=False)
+    pli = assigned_entry(pair_pli, maximize=True)
+    scores = np.full(shape, np.nan)
+    for pair in pair_rmsd.keys() & pair_pli.keys():
+        cell = coordinates(pair)
+        passed = pair_rmsd[pair]['score'] < 2.0 and pair_pli[pair]['score'] > 0.8
+        if np.isnan(scores[cell]) or passed:
+            scores[cell] = int(passed)
+    success = assign(np.where(scores == 1, scores, np.nan), maximize=True)
+    successful = int(index in success) if np.isfinite(scores[index]).any() else None
+    rmsd_pose = rmsd or pair_rmsd.get((pli.get('reference_ligand'), pli.get('model_ligand')), {})
+    return rmsd.get('score'), rmsd_pose.get('lddt_lp'), pli.get('score'), successful
+
+
+def get_ligand_value(output_path, native_chain_id_1, native_chain_id_2, evaluated_chains=None):
     try:
-        with open(output_path, 'r') as f:
-            data = json.load(f)
-        if data.get("status", "SUCCESS") != "SUCCESS":
-            raise ValueError("OpenStructure did not report success")
-        
-        for item in data['rmsd']['assigned_scores']:
-            reference_ligand_name = item['reference_ligand']
-            #  native_chain_id_2 is ligand by default
-            if native_chain_id_2 == reference_ligand_name.split('.')[0]:
-                rmsd = item['score']
-                lddt_lp = item['lddt_lp']
-        
-        for item in data['lddt_pli']['assigned_scores']:
-            reference_ligand_name = item['reference_ligand']
-            #  native_chain_id_2 is ligand by default
-            if native_chain_id_2  == reference_ligand_name.split('.')[0]:
-                lddt_pli = item['score']
-    
+        with open(output_path) as handle:
+            data = json.load(handle)
     except FileNotFoundError:
-        print(f"FileNotFoundError: {output_path}")  # Return None if the file does not exist
-    finally:
-        return rmsd,lddt_lp,lddt_pli
+        return None, None, None, None
+    if data.get('status') != 'SUCCESS':
+        return None, None, None, None
+    return _ligand_values(data, native_chain_id_2, evaluated_chains)
+
 
 def evaluate_structure(
     pred,
@@ -134,6 +185,8 @@ def evaluate_structure(
     return result
 
 def ost_detail_path(row, detail_path, mode):
+    if mode == "ligand":
+        mode = "ligand_pairs"
     return os.path.join(detail_path, f"{row['pdb_id']}_{row['seed']}_{row['sample']}_{mode}_ost.json")
 
 
@@ -141,7 +194,7 @@ def has_prediction(path):
     return isinstance(path, (str, os.PathLike)) and os.path.isfile(path)
 
 
-def complete_ost_detail(path):
+def complete_ost_detail(path, mode):
     try:
         with open(path) as handle:
             data = json.load(handle)
@@ -149,7 +202,14 @@ def complete_ost_detail(path):
         return False
     if not isinstance(data, dict) or data.get("status", "SUCCESS") != "SUCCESS":
         return False
-    return "dockq_interfaces" in data or {"rmsd", "lddt_pli"} <= data.keys()
+    if mode == "ligand":
+        try:
+            _ligand_pairs(data, "rmsd")
+            _ligand_pairs(data, "lddt_pli")
+        except (KeyError, ValueError):
+            return False
+        return True
+    return "dockq_interfaces" in data
 
 
 def ost_evaluation(args):
@@ -161,7 +221,7 @@ def ost_evaluation(args):
     if not has_prediction(prediction_path):
         return
     output_path = ost_detail_path(row, detail_path, mode)
-    if complete_ost_detail(output_path):
+    if complete_ost_detail(output_path, mode):
         return
 
     native_path = os.path.join(ground_truth_path, f'{pdb_id}.cif')
@@ -169,7 +229,7 @@ def ost_evaluation(args):
         with TemporaryDirectory(dir=detail_path) as staging:
             temporary_output = os.path.join(staging, "ost.json")
             process = evaluate_structure(prediction_path, native_path, temporary_output, mode=mode)
-            if process.returncode != 0 or not complete_ost_detail(temporary_output):
+            if process.returncode != 0 or not complete_ost_detail(temporary_output, mode):
                 print(f"OpenStructure failed for {output_path}: {process.stderr.decode(errors='replace').strip()}")
                 return
             os.replace(temporary_output, output_path)
@@ -177,7 +237,7 @@ def ost_evaluation(args):
         print(f"Error while scoring {output_path}")
         print(traceback.format_exc())
 
-def ost_get_result(args):
+def ost_get_result(args, ligand_targets=None):
     row, _, detail_path, mode = args
     if 'interface_chain_id_1' in row.keys() and 'interface_chain_id_2' in row.keys():
         interface_chain_id_1 = row["interface_chain_id_1"]
@@ -197,7 +257,8 @@ def ost_get_result(args):
         if not available:
             scores = (None,) * len(fields)
         elif mode == "ligand":
-            scores = get_ligand_value(output_path, interface_chain_id_1, interface_chain_id_2)
+            chains = ligand_targets.get(row["pdb_id"]) if ligand_targets is not None else None
+            scores = get_ligand_value(output_path, interface_chain_id_1, interface_chain_id_2, chains)
         else:
             scores = get_structure_value(output_path, interface_chain_id_1, interface_chain_id_2)
         result.update(zip(fields, scores))
@@ -205,7 +266,8 @@ def ost_get_result(args):
     except Exception:
         print(f"Error when reading OpenStructure scores from {output_path}")
         print(traceback.format_exc())
-        return None
+        result.update(dict.fromkeys(fields))
+        return result
 
 
 
@@ -221,6 +283,11 @@ def eval_by_ost(target_df,target_type,evaluation_dir,ground_truth_dir,max_worker
     elif target_type == "interface_protein_ligand":
         mode = "ligand"
     
+    ligand_targets = None
+    if mode == "ligand":
+        column = "interface_chain_id_2" if "interface_chain_id_2" in target_df else "native_chain_id_2"
+        ligand_targets = target_df.groupby("pdb_id")[column].unique().apply(list).to_dict()
+
     tasks = []
     for index, row in target_df.iterrows():
         tasks.append((
@@ -250,7 +317,7 @@ def eval_by_ost(target_df,target_type,evaluation_dir,ground_truth_dir,max_worker
     results = [None] * len(tasks)
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         future_to_index = {
-            executor.submit(ost_get_result, task): index for index, task in enumerate(tasks)
+            executor.submit(ost_get_result, task, ligand_targets): index for index, task in enumerate(tasks)
         }
         for future in tqdm(as_completed(future_to_index), total=len(tasks)):
             results[future_to_index[future]] = future.result()
