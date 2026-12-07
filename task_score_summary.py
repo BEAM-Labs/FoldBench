@@ -3,7 +3,7 @@ import os
 import glob
 import argparse
 
-metric_max = ['dockq_score','lddt-lp','lddt-pli','gdt-ts','tm-score','lddt']
+metric_max = ['dockq_score','lddt-lp','lddt-pli','gdt-ts','gdt_ts','tm-score','tm_score','lddt']
 metric_min = ['irmsd','lrmsd','rmsd']
 
 target_metrics_summary = {}
@@ -49,28 +49,20 @@ def find_overlap_sample(df, ref_df):
         mask = [tuple(row) in common_tuples for row in df[['pdb_id']].values]
 
     
-    df = df[mask]
-    return df
+    return df.loc[mask]
 
 # Get best prediction for each target
 def get_best_rows(df, metric, metric_type):
-    if metric_type == 'rank':
-        if 'interface_chain_id_1' in df.columns and 'interface_chain_id_2' in df.columns:
-            best_rows = df.loc[df.groupby(["pdb_id","interface_chain_id_1","interface_chain_id_2"])['ranking_score'].idxmax()]
-        else:
-            best_rows = df.loc[df.groupby(["pdb_id"])['ranking_score'].idxmax()]
-    elif metric_type == 'best':
-        if metric in metric_max:
-            if 'interface_chain_id_1' in df.columns and 'interface_chain_id_2' in df.columns:
-                best_rows = df.loc[df.groupby(["pdb_id","interface_chain_id_1","interface_chain_id_2"])[metric].idxmax()]
-            else:
-                best_rows = df.loc[df.groupby(["pdb_id"])[metric].idxmax()]
-        elif metric in metric_min:
-            if 'interface_chain_id_1' in df.columns and 'interface_chain_id_2' in df.columns:
-                best_rows = df.loc[df.groupby(["pdb_id","interface_chain_id_1","interface_chain_id_2"])[metric].idxmin()]
-            else:
-                best_rows = df.loc[df.groupby(["pdb_id"])[metric].idxmin()]
-    return best_rows
+    column = "ranking_score" if metric_type == "rank" else metric
+    keys = ["pdb_id"]
+    if {"interface_chain_id_1", "interface_chain_id_2"} <= set(df.columns):
+        keys.extend(("interface_chain_id_1", "interface_chain_id_2"))
+    values = df.dropna(subset=[column]).groupby(keys, sort=False)[column]
+    if metric_type == "rank" or metric in metric_max:
+        return df.loc[values.idxmax()]
+    if metric in metric_min:
+        return df.loc[values.idxmin()]
+    raise ValueError(f"Unknown metric {metric!r}")
 
 def calculate_success_rate(df, metric, metric_type, expected_targets=None):
     """Measure success over the requested benchmark targets."""
@@ -115,8 +107,6 @@ def calculate_score_avg(df, metric, metric_type):
         float: Success rate
     """
 
-    if metric_type == 'best':
-        df = df[df[metric].notna()]
     best_rows = get_best_rows(df, metric,metric_type)
     avg_score = best_rows[metric].mean()
 
@@ -209,42 +199,38 @@ if __name__ == "__main__":
         "--algorithm_names", required=False, default= ['Protenix'], nargs='+', help="models to evaluate",
     )
     parser.add_argument(
-        "--targets", required=False, default= ["interface_protein_ligand","interface_antibody_antigen","interface_protein_dna", "monomer_protein"], nargs='+', help="targets to evaluate.",
+        "--targets", nargs='+', choices=target_metrics_summary,
+        help="Task names. Defaults to all supported target CSVs in --target_dir.",
     )
     parser.add_argument(
-        "--metric_type", required=False, default= "rank", help="rank or best",
+        "--metric_type", choices=("rank", "best"), default="rank",
     )
     args = parser.parse_args()
-    results = process_csv_files(args.evaluation_dir,args.target_dir,args.output_path,args.algorithm_names,args.targets,args.metric_type)
-    
-    for target in args.targets:
-        for metric in target_metrics_summary[target].keys():
-            for model in args.algorithm_names:
+    targets = args.targets or [
+        task for task in target_metrics_summary
+        if os.path.isfile(os.path.join(args.target_dir, f"{task}.csv"))
+    ]
+    if not targets:
+        parser.error(f"No supported target CSVs in {args.target_dir}")
+    for task in targets:
+        path = os.path.join(args.target_dir, f"{task}.csv")
+        if not os.path.isfile(path):
+            parser.error(f"Target CSV does not exist: {path}")
+    results = process_csv_files(
+        args.evaluation_dir, args.target_dir, args.output_path,
+        args.algorithm_names, targets, args.metric_type,
+    )
 
-                if target not in results[model].keys():
-                    print(f'{model}: {target} not found')
-                    continue
-                if metric in results[model][target].keys():
-                    target_metrics_summary[target][metric].append(results[model][target][metric])
-                else:
-                    target_metrics_summary[target][metric].append(None)
-
-    # Create a DataFrame with models as columns
-    df_wide = pd.DataFrame()
-    for target in target_metrics_summary.keys():
-        for metric in target_metrics_summary[target].keys():
-            row_data = {
-                'target': target,
-                'metric': metric
+    rows = []
+    for target in targets:
+        for metric in target_metrics_summary[target]:
+            values = {
+                model: results[model].get(target, {}).get(metric)
+                for model in args.algorithm_names
             }
-            # Add model values as columns
-            for i, model in enumerate(args.algorithm_names):
-                if i < len(target_metrics_summary[target][metric]) and target_metrics_summary[target][metric][i] is not None:
-                    row_data[model] = round(target_metrics_summary[target][metric][i],2)
-                else:
-                    row_data[model] = None
-            if row_data[model] is not None:
-                df_wide = pd.concat([df_wide, pd.DataFrame([row_data])], ignore_index=True)
+            if any(value is not None for value in values.values()):
+                rows.append({"target": target, "metric": metric, **values})
+    df_wide = pd.DataFrame(rows, columns=["target", "metric", *args.algorithm_names]).round(2)
     
     # Save the wide format DataFrame
     df_wide.to_csv(args.output_path, index=False)

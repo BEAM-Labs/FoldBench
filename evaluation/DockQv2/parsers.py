@@ -6,7 +6,6 @@ from Bio.PDB.PDBExceptions import PDBConstructionWarning
 from Bio.PDB.PDBExceptions import PDBConstructionException
 from Bio.PDB.PDBParser import as_handle
 from Bio.SeqUtils import seq1
-import collections
 
 custom_map = {"MSE": "M", "CME": "C"}
 
@@ -69,13 +68,20 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
         chain_id_list = mmcif_dict["_atom_site.label_asym_id"]
 
 
-        entity_to_mmcif_chains  = collections.defaultdict(list)
-        for idx,entity_id in enumerate(mmcif_dict["_atom_site.label_entity_id"]):
-            entity_to_mmcif_chains[entity_id].append(mmcif_dict["_atom_site.label_asym_id"][idx])
-        polymer_id_list = []
-        for idx,entity_id in enumerate(mmcif_dict["_entity_poly_seq.entity_id"]):
-            polymer_id_list+=entity_to_mmcif_chains[entity_id]
-        polymer_id_list=list(set(polymer_id_list))
+        polymer_entities = set(mmcif_dict.get("_entity_poly_seq.entity_id")
+                               or mmcif_dict.get("_entity_poly.entity_id", ()))
+        if polymer_entities and "_atom_site.label_entity_id" in mmcif_dict:
+            polymer_chains = {
+                chain for chain, entity in zip(chain_id_list, mmcif_dict["_atom_site.label_entity_id"])
+                if entity in polymer_entities
+            }
+        else:
+            # Some predicted mmCIFs contain only atom-site data. A label sequence
+            # position is defined for polymer residues, including modified ones.
+            polymer_chains = {
+                chain for chain, seq_id in zip(chain_id_list, mmcif_dict.get("_atom_site.label_seq_id", ()))
+                if seq_id.isdecimal()
+            }
 
         x_list = [float(x) for x in mmcif_dict["_atom_site.Cartn_x"]]
         y_list = [float(x) for x in mmcif_dict["_atom_site.Cartn_y"]]
@@ -220,7 +226,7 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
                 current_residue_id = resseq
                 current_resname = resname
                 
-                if chainid in polymer_id_list:
+                if chainid in polymer_chains:
                     resname1 = (
                         seq1(current_resname, custom_map=custom_map)
                         if len(current_resname) == 3

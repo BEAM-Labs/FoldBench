@@ -1,19 +1,13 @@
-import itertools
-from functools import partial
-import pandas as pd
-from tqdm import tqdm
 import json
 import os
-from multiprocessing import Pool
-import traceback
 import subprocess
-import numpy as np
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed,TimeoutError
+import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from shlex import quote
+from tempfile import TemporaryDirectory
+
 import pandas as pd
 from tqdm import tqdm
-import traceback
-import json
-import os
 
 OST_COMPARE_LIGAND_STRUCTURE = r"""
 ost compare-ligand-structures \
@@ -35,6 +29,11 @@ OST_COMPARE_STRUCTURE = r"""
         --lddt --rigid-scores --tm-score --dockq \
 """
 
+OST_METRICS = {
+    "structure": ("dockq_score", "irmsd", "lrmsd", "len_dockq", "lddt", "tm_score", "gdt_ts", "rmsd"),
+    "ligand": ("rmsd", "lddt-lp", "lddt-pli"),
+}
+
 def get_structure_value(output_path,native_chain_id_1,native_chain_id_2):
     """Read interface metrics for the requested reference chains."""
     dockq = None
@@ -48,6 +47,8 @@ def get_structure_value(output_path,native_chain_id_1,native_chain_id_2):
     try:
         with open(output_path, 'r') as f:
             data = json.load(f)
+        if data.get("status", "SUCCESS") != "SUCCESS":
+            raise ValueError("OpenStructure did not report success")
         
 
         reference_pair = {native_chain_id_1, native_chain_id_2}
@@ -77,6 +78,8 @@ def get_ligand_value(output_path,native_chain_id_1,native_chain_id_2):
     try:
         with open(output_path, 'r') as f:
             data = json.load(f)
+        if data.get("status", "SUCCESS") != "SUCCESS":
+            raise ValueError("OpenStructure did not report success")
         
         for item in data['rmsd']['assigned_scores']:
             reference_ligand_name = item['reference_ligand']
@@ -107,9 +110,9 @@ def evaluate_structure(
     if mode == 'ligand':
         result = subprocess.run(
             OST_COMPARE_LIGAND_STRUCTURE.format(
-                model_file=str(pred),
-                reference_file=str(reference),
-                output_path=os.path.join(outdir),
+                model_file=quote(str(pred)),
+                reference_file=quote(str(reference)),
+                output_path=quote(str(outdir)),
                 ),
                 shell=True,  # noqa: S602
                 check=False,
@@ -119,9 +122,9 @@ def evaluate_structure(
     elif mode == 'structure':
         result = subprocess.run(
             OST_COMPARE_STRUCTURE.format(
-                model_file=str(pred),
-                reference_file=str(reference),
-                output_path=os.path.join(outdir),
+                model_file=quote(str(pred)),
+                reference_file=quote(str(reference)),
+                output_path=quote(str(outdir)),
                 ),
                 shell=True,  # noqa: S602
                 check=False,
@@ -130,41 +133,52 @@ def evaluate_structure(
             )
     return result
 
+def ost_detail_path(row, detail_path, mode):
+    return os.path.join(detail_path, f"{row['pdb_id']}_{row['seed']}_{row['sample']}_{mode}_ost.json")
+
+
+def has_prediction(path):
+    return isinstance(path, (str, os.PathLike)) and os.path.isfile(path)
+
+
+def complete_ost_detail(path):
+    try:
+        with open(path) as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or data.get("status", "SUCCESS") != "SUCCESS":
+        return False
+    return "dockq_interfaces" in data or {"rmsd", "lddt_pli"} <= data.keys()
+
+
 def ost_evaluation(args):
     row, ground_truth_path, detail_path, mode= args
 
     pdb_id = row["pdb_id"]
-    seed = row["seed"]
-    sample = row["sample"]
     prediction_path = row["prediction_path"]
 
-    output_path = f'{detail_path}/{pdb_id}_{seed}_{sample}_{mode}_ost.json'
-    if os.path.exists(output_path):
-        return "exist"
+    if not has_prediction(prediction_path):
+        return
+    output_path = ost_detail_path(row, detail_path, mode)
+    if complete_ost_detail(output_path):
+        return
 
-    if not os.path.exists(prediction_path):
-        print(f"prediction_path is None for {pdb_id} with seed {seed} and sample {sample}")
-        return "prediction_path is None"
-    
     native_path = os.path.join(ground_truth_path, f'{pdb_id}.cif')
-    
     try:
-        evaluate_structure(
-            pred = prediction_path,
-            reference = native_path,
-            outdir = output_path,
-            mode = mode
-        )
-    except BaseException as e:
-        print(f"Error when calculating dockq for {pdb_id} with seed {seed} and sample {sample}")
+        with TemporaryDirectory(dir=detail_path) as staging:
+            temporary_output = os.path.join(staging, "ost.json")
+            process = evaluate_structure(prediction_path, native_path, temporary_output, mode=mode)
+            if process.returncode != 0 or not complete_ost_detail(temporary_output):
+                print(f"OpenStructure failed for {output_path}: {process.stderr.decode(errors='replace').strip()}")
+                return
+            os.replace(temporary_output, output_path)
+    except OSError:
+        print(f"Error while scoring {output_path}")
         print(traceback.format_exc())
-        return "Error when calculating dockq"
 
 def ost_get_result(args):
-    
-    row, ground_truth_path, detail_path, mode= args
-
-    pdb_id = row["pdb_id"]
+    row, _, detail_path, mode = args
     if 'interface_chain_id_1' in row.keys() and 'interface_chain_id_2' in row.keys():
         interface_chain_id_1 = row["interface_chain_id_1"]
         interface_chain_id_2 = row["interface_chain_id_2"]
@@ -174,45 +188,22 @@ def ost_get_result(args):
     elif 'chain_id' in row.keys():
         interface_chain_id_1 = row["chain_id"]
         interface_chain_id_2 = row["chain_id"]
-    seed = row["seed"]
-    sample = row["sample"]
-    prediction_path = row["prediction_path"]
-    
-    output_path = f'{detail_path}/{pdb_id}_{seed}_{sample}_{mode}_ost.json'
-
-    if not os.path.exists(prediction_path):
-        print(f"prediction_path is None for {pdb_id} with seed {seed} and sample {sample}")
-        return "prediction_path is None"
-
-
-    result = {
-            **row,
-        }
+    output_path = ost_detail_path(row, detail_path, mode)
+    available = has_prediction(row["prediction_path"])
+    result = dict(row)
+    fields = OST_METRICS[mode]
 
     try:
-        if mode == 'ligand':
-            rmsd,lddt_lp, lddt_pli = get_ligand_value(output_path,interface_chain_id_1,interface_chain_id_2)
-            result.update({
-                'rmsd': rmsd,
-                'lddt-lp': lddt_lp,
-                'lddt-pli': lddt_pli,
-            })
-        elif mode == 'structure':
-            dockq_ost,irmsd,lrmsd,len_dockq,lddt,tm_score,gdt_ts,rmsd = get_structure_value(output_path,interface_chain_id_1,interface_chain_id_2)
-            result.update({
-                'dockq_score': dockq_ost,
-                'irmsd':irmsd,
-                'lrmsd':lrmsd,
-                'len_dockq':len_dockq,
-                'lddt':lddt,
-                'tm_score':tm_score,
-                'gdt_ts':gdt_ts,
-                'rmsd':rmsd
-            })
-
+        if not available:
+            scores = (None,) * len(fields)
+        elif mode == "ligand":
+            scores = get_ligand_value(output_path, interface_chain_id_1, interface_chain_id_2)
+        else:
+            scores = get_structure_value(output_path, interface_chain_id_1, interface_chain_id_2)
+        result.update(zip(fields, scores))
         return result
-    except BaseException as e:
-        print(f"Error when calculating dockq for {pdb_id} with seed {seed} and sample {sample}")
+    except Exception:
+        print(f"Error when reading OpenStructure scores from {output_path}")
         print(traceback.format_exc())
         return None
 
@@ -221,8 +212,7 @@ def ost_get_result(args):
 def eval_by_ost(target_df,target_type,evaluation_dir,ground_truth_dir,max_workers = 64):
 
     detail_path = os.path.join(evaluation_dir, 'detail')
-    if not os.path.exists(detail_path):
-        os.makedirs(detail_path)
+    os.makedirs(detail_path, exist_ok=True)
 
     mode = ''
     
@@ -240,45 +230,34 @@ def eval_by_ost(target_df,target_type,evaluation_dir,ground_truth_dir,max_worker
                 mode
             ))
     
-    results_ost = []
-    # evaluation by ost
+    scoring_tasks = {}
+    for task in tasks:
+        row = task[0]
+        prediction = row["prediction_path"]
+        if not has_prediction(prediction):
+            continue
+        path = ost_detail_path(row, detail_path, mode)
+        previous = scoring_tasks.setdefault(path, task)
+        if previous is not task and not os.path.samefile(previous[0]["prediction_path"], prediction):
+            raise ValueError(f"Different prediction files would use the same OpenStructure detail path: {path}")
+
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(ost_evaluation, task) for task in scoring_tasks.values()]
+        for future in tqdm(as_completed(futures), total=len(futures)):
+            future.result()
 
-            future_to_task = {executor.submit(ost_evaluation , task): task for task in tasks}
-            for future in tqdm(as_completed(future_to_task), total=len(tasks)):
-                try:
-                    result = future.result(timeout=20)
-                    if result is not None:
-                        results_ost.append(result)
-                except TimeoutError:
-                    print("this took too long...")
-                    task = future_to_task[future]
-                    future.cancel()
-                except Exception as e:
-                    task = future_to_task[future]
-                    print(f"Error occurred for task: {task}")
-                    print(traceback.format_exc())
-                    future.cancel()
-    
-    results = []
+    # Keep the input order so equal ranking scores have a consistent winner.
+    results = [None] * len(tasks)
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_task = {executor.submit(ost_get_result, task): task for task in tasks}
+        future_to_index = {
+            executor.submit(ost_get_result, task): index for index, task in enumerate(tasks)
+        }
+        for future in tqdm(as_completed(future_to_index), total=len(tasks)):
+            results[future_to_index[future]] = future.result()
 
-        for future in tqdm(as_completed(future_to_task), total=len(tasks)):
-            try:
-                result = future.result(timeout=20)
-                if result is not None:  
-                    results.append(result)
-            except TimeoutError:
-                print("this took too long...")
-                task = future_to_task[future]
-                future.cancel()#
-            except Exception as e:
-                task = future_to_task[future]
-                print(f"Error occurred for task: {task}")
-                print(traceback.format_exc())
-                future.cancel()
-
+    results = [result for result in results if result is not None]
     print(f"Total results for {target_type}: {len(results)}")
-    df = pd.DataFrame(results)
+    df = pd.DataFrame(results) if results else pd.DataFrame(
+        columns=target_df.columns.union(OST_METRICS[mode], sort=False),
+    )
     df.to_csv(os.path.join(evaluation_dir,'raw',f"{target_type}_ost.csv"), index=False)

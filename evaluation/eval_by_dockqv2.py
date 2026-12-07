@@ -18,6 +18,10 @@ import traceback
 import numpy as np
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
+from .eval_by_ost import has_prediction
+
+DOCKQ_METRICS = ("lrmsd", "irmsd", "dockq_score")
+
 AMINO_ACIDS = {
     'ALA', 'ARG', 'ASN', 'ASP', 'CYS',
     'GLN', 'GLU', 'GLY', 'HIS', 'ILE',
@@ -224,15 +228,10 @@ def process_single_case(args):
 
     output_path = f'{detail_path}/{pdb_id}_{seed}_{sample}_{interface_chain_id_1}_{interface_chain_id_2}_{mode}_dockqv2.json'
 
-    if not os.path.exists(prediction_path):
-        print(f"prediction_path is None for {pdb_id} with seed {seed} and sample {sample}")
-        return "prediction_path is None"
-    
     native_path = os.path.join(ground_truth_path, f'{pdb_id}.cif')
-
-    result = {
-        **row,
-    }
+    result = dict(row, **dict.fromkeys(DOCKQ_METRICS))
+    if not has_prediction(prediction_path):
+        return result
     
     if mode == 'ligand':
         small_molecule = True
@@ -249,7 +248,7 @@ def process_single_case(args):
         )
 
         if info is None:
-            return None
+            return result
         else:
             json.dump(info, open(output_path, 'w'), cls=NumpyEncoder)
 
@@ -265,10 +264,10 @@ def process_single_case(args):
         
         return result
         
-    except BaseException as e:
+    except Exception:
         print(f"Error when calculating dockq for {pdb_id} with seed {seed} and sample {sample}")
         print(traceback.format_exc())
-        return None
+        return result
 
 
 
@@ -298,26 +297,18 @@ def eval_by_dockqv2(target_df,interface_type,evaluation_dir,ground_truth_dir,max
             ))
     
     
-    results = []
+    # Keep the input order so equal ranking scores have a consistent winner.
+    results = [None] * len(tasks)
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        future_to_index = {
+            executor.submit(process_single_case, task): index for index, task in enumerate(tasks)
+        }
+        for future in tqdm(as_completed(future_to_index), total=len(tasks)):
+            results[future_to_index[future]] = future.result()
 
-        future_to_task = {executor.submit(process_single_case, task): task for task in tasks}
-
-        for future in tqdm(as_completed(future_to_task), total=len(tasks)):
-            try:
-                result = future.result(timeout=20)
-                if result is not None:  
-                    results.append(result)
-            except TimeoutError:
-                print("this took too long...")
-                task = future_to_task[future]
-                future.cancel()
-            except Exception as e:
-                task = future_to_task[future]
-                print(f"Error occurred for task: {task}")
-                print(traceback.format_exc())
-                future.cancel()
-
+    results = [result for result in results if result is not None]
     print(f"Total results for {interface_type}: {len(results)}")
-    df = pd.DataFrame(results)
+    df = pd.DataFrame(results) if results else pd.DataFrame(
+        columns=target_df.columns.union(DOCKQ_METRICS, sort=False),
+    )
     df.to_csv(os.path.join(evaluation_dir,'raw',f"{interface_type}_dockqv2.csv"), index=False)
