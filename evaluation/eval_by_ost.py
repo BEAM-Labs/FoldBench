@@ -5,6 +5,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from shlex import quote
 from tempfile import TemporaryDirectory
+from urllib.parse import quote as encode_chain
 
 import numpy as np
 import pandas as pd
@@ -35,41 +36,29 @@ OST_METRICS = {
     "structure": ("dockq_score", "irmsd", "lrmsd", "len_dockq", "lddt", "tm_score", "gdt_ts", "rmsd"),
     "ligand": ("rmsd", "lddt-lp", "lddt-pli", "ligand_success"),
 }
+OST_METRICS["monomer"] = OST_METRICS["structure"]
 
-def get_structure_value(output_path,native_chain_id_1,native_chain_id_2):
-    """Read interface metrics for the requested reference chains."""
-    dockq = None
-    irmsd = None
-    lrmsd = None
-    len_dockq = None
-    lddt = None
-    tm_score = None
-    gdt_ts = None
-    rmsd = None
+def get_structure_value(output_path, native_chain_id_1, native_chain_id_2):
+    """Read metrics for the requested reference pair and the scored assembly."""
     try:
-        with open(output_path, 'r') as f:
-            data = json.load(f)
-        if data.get("status", "SUCCESS") != "SUCCESS":
-            raise ValueError("OpenStructure did not report success")
-        
+        with open(output_path) as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return (None,) * 8
+    if data.get("status", "SUCCESS") != "SUCCESS":
+        return (None,) * 8
 
-        reference_pair = {native_chain_id_1, native_chain_id_2}
-        for i, interface in enumerate(data['dockq_interfaces']):
-            # OpenStructure lists the reference chains before the mapped model chains.
-            if len(interface) >= 2 and set(interface[:2]) == reference_pair:
-                dockq = data['dockq'][i]
-                irmsd = data['irmsd'][i]
-                lrmsd = data['lrmsd'][i]
-                break
-        len_dockq = len(data['dockq'])
-        lddt = data['lddt']
-        tm_score = data['tm_score']
-        gdt_ts = data['oligo_gdtts']
-        rmsd = data['rmsd']
-    except FileNotFoundError:
-        print(f"FileNotFoundError: {output_path}")  # Return None if the file does not exist
-    finally:
-        return dockq,irmsd,lrmsd,len_dockq,lddt,tm_score,gdt_ts,rmsd
+    reference_pair = {native_chain_id_1, native_chain_id_2}
+    interface_scores = (None,) * 3
+    for index, interface in enumerate(data.get("dockq_interfaces") or ()):
+        # The first two IDs identify the reference interface.
+        if len(interface) >= 2 and set(interface[:2]) == reference_pair:
+            arrays = [data.get(key) or [] for key in ("dockq", "irmsd", "lrmsd")]
+            interface_scores = tuple(values[index] if index < len(values) else None for values in arrays)
+            break
+    globals_ = tuple(data.get(key) for key in ("lddt", "tm_score", "oligo_gdtts", "rmsd"))
+    return (*interface_scores, len(data.get("dockq") or ()), *globals_)
+
 
 def _ligand_pairs(data, metric):
     expected = {
@@ -155,7 +144,8 @@ def evaluate_structure(
     reference,
     outdir: str,
     executable: str = "/bin/bash",
-    mode = 'ligand' # all, structure, ligand
+    mode="ligand",
+    reference_chain=None,
 ) -> None:
     """Evaluate the structure."""
     if mode == 'ligand':
@@ -170,7 +160,14 @@ def evaluate_structure(
                 executable=executable,
                 capture_output=True,
             )
-    elif mode == 'structure':
+    elif mode == "monomer":
+        command = [
+            "ost", "compare-structures", "-m", str(pred), "-r", str(reference), "-o", str(outdir),
+            "--fault-tolerant", "--min-pep-length", "4", "--min-nuc-length", "4",
+            "--lddt", "--rigid-scores", "--tm-score", "--reference-chain", str(reference_chain),
+        ]
+        result = subprocess.run(command, check=False, capture_output=True)
+    else:
         result = subprocess.run(
             OST_COMPARE_STRUCTURE.format(
                 model_file=quote(str(pred)),
@@ -187,6 +184,8 @@ def evaluate_structure(
 def ost_detail_path(row, detail_path, mode):
     if mode == "ligand":
         mode = "ligand_pairs"
+    elif mode == "monomer":
+        mode = f"monomer_{encode_chain(str(row['chain_id']), safe='')}"
     return os.path.join(detail_path, f"{row['pdb_id']}_{row['seed']}_{row['sample']}_{mode}_ost.json")
 
 
@@ -209,6 +208,8 @@ def complete_ost_detail(path, mode):
         except (KeyError, ValueError):
             return False
         return True
+    if mode == "monomer":
+        return "reference_chain" in data and "lddt" in data
     return "dockq_interfaces" in data
 
 
@@ -228,7 +229,10 @@ def ost_evaluation(args):
     try:
         with TemporaryDirectory(dir=detail_path) as staging:
             temporary_output = os.path.join(staging, "ost.json")
-            process = evaluate_structure(prediction_path, native_path, temporary_output, mode=mode)
+            process = evaluate_structure(
+                prediction_path, native_path, temporary_output, mode=mode,
+                **({"reference_chain": row["chain_id"]} if mode == "monomer" else {}),
+            )
             if process.returncode != 0 or not complete_ost_detail(temporary_output, mode):
                 print(f"OpenStructure failed for {output_path}: {process.stderr.decode(errors='replace').strip()}")
                 return
@@ -278,7 +282,9 @@ def eval_by_ost(target_df,target_type,evaluation_dir,ground_truth_dir,max_worker
 
     mode = ''
     
-    if target_type in ["interface_protein_protein","interface_antibody_antigen","interface_protein_peptide","interface_protein_dna","interface_protein_rna","monomer_dna","monomer_rna","monomer_protein"]:
+    if target_type.startswith("monomer_"):
+        mode = "monomer"
+    elif target_type in ["interface_protein_protein", "interface_antibody_antigen", "interface_protein_peptide", "interface_protein_dna", "interface_protein_rna"]:
         mode = "structure"
     elif target_type == "interface_protein_ligand":
         mode = "ligand"
