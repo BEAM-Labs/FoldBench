@@ -7,7 +7,8 @@ from Bio.PDB.PDBExceptions import PDBConstructionException
 from Bio.PDB.PDBParser import as_handle
 from Bio.SeqUtils import seq1
 
-custom_map = {"MSE": "M", "CME": "C"}
+MODIFIED_DNA_BASES = {"5CM": "C"}
+custom_map = {"MSE": "M", "CME": "C", **MODIFIED_DNA_BASES}
 
 
 class MMCIFParser(Bio.PDB.MMCIFParser):
@@ -58,6 +59,7 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
         atom_serial_list = mmcif_dict["_atom_site.id"]
         atom_id_list = mmcif_dict["_atom_site.label_atom_id"]
         residue_id_list = mmcif_dict["_atom_site.label_comp_id"]
+        label_seq_ids = mmcif_dict.get("_atom_site.label_seq_id", ())
 
         
         try:
@@ -79,7 +81,7 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
             # Some predicted mmCIFs contain only atom-site data. A label sequence
             # position is defined for polymer residues, including modified ones.
             polymer_chains = {
-                chain for chain, seq_id in zip(chain_id_list, mmcif_dict.get("_atom_site.label_seq_id", ()))
+                chain for chain, seq_id in zip(chain_id_list, label_seq_ids)
                 if seq_id.isdecimal()
             }
 
@@ -139,6 +141,9 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
             if chains and chainid not in chains:
                 continue
             fieldname = fieldname_list[i]
+            if (fieldname == "HETATM" and chainid in polymer_chains and label_seq_ids
+                    and label_seq_ids[i].isdecimal() and residue_id_list[i] in MODIFIED_DNA_BASES):
+                fieldname = "ATOM"
             if fieldname == "HETATM" and not parse_hetatms:
                 continue
             element = element_list[i].upper() if element_list else None

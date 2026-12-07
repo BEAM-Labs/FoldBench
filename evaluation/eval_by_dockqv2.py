@@ -19,6 +19,7 @@ import numpy as np
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from .eval_by_ost import has_prediction, ost_detail_path
+from .DockQv2.parsers import MODIFIED_DNA_BASES
 from .references import reference_for_scoring, reference_revision
 
 DOCKQ_METRICS = ("lrmsd", "irmsd", "dockq_score", "dockq_status")
@@ -35,6 +36,7 @@ AMINO_ACIDS = {
 NUCLEOTIDES = {
     # DNA
     'DA', 'DT', 'DG', 'DC', 'DI', 'DU',
+    *MODIFIED_DNA_BASES,
     # RNA
     'A', 'U', 'G', 'C', 'I'
 }

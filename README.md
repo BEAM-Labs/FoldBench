@@ -30,6 +30,8 @@ The FoldBench benchmark targets are open source. This comprehensive dataset, loc
 
 ## 🏆 Leaderboard
 
+The tables below report the published FoldBench v1 results.
+
 **Evaluation Metrics:** Interface prediction tasks are evaluated by success rate, while monomer prediction tasks use LDDT (Local Distance Difference Test) scores. All results are based on comprehensive evaluations across our low-homology benchmark dataset.
 
 ### Results on targets released after 2023-01 (full set)
@@ -136,7 +138,8 @@ assembly correspondence, and monomer scores use the chain named in the
 target table.
 
 For 8RPX, the scorer derives the shared A conformation of DNA chains F and G
-from the original FoldBench assembly. The reference hash is checked, the
+from the original FoldBench assembly and retains the modified DNA base 5CM
+at its annotated polymer positions. The reference hash is checked, the
 derived file goes under `detail/references/`, and revised scores have separate
 detail filenames. Use the `v1.0` release for the original evaluation.
 

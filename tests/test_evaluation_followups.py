@@ -4,6 +4,7 @@ import subprocess
 import sys
 import unittest
 from importlib import import_module
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -11,7 +12,7 @@ from unittest.mock import patch
 import pandas as pd
 
 from evaluation.DockQv2.parsers import MMCIFParser
-from evaluation.eval_by_dockqv2 import process_single_case
+from evaluation.eval_by_dockqv2 import process_single_case, reformat_type
 from task_score_summary import calculate_score_avg, calculate_success_rate
 
 
@@ -83,6 +84,29 @@ class EvaluationFollowupTest(unittest.TestCase):
             [(chain.id, chain.sequence, chain.is_het) for chain in observed],
             [(chain.id, chain.sequence, chain.is_het) for chain in expected],
         )
+
+    def test_polymer_5cm_is_retained_as_dna_but_free_5cm_is_not(self):
+        columns = (
+            "group_PDB id type_symbol label_atom_id label_alt_id label_comp_id "
+            "label_asym_id label_entity_id label_seq_id pdbx_PDB_ins_code "
+            "Cartn_x Cartn_y Cartn_z occupancy B_iso_or_equiv auth_seq_id "
+            "auth_asym_id pdbx_PDB_model_num"
+        ).split()
+        rows = [
+            "ATOM 1 C C1' . DC A 1 1 ? 0 0 0 1 0 1 A 1",
+            "HETATM 2 C C1' . 5CM A 1 2 ? 1 0 0 1 0 2 A 1",
+            "HETATM 3 C C5M . 5CM A 1 2 ? 1 1 0 1 0 2 A 1",
+            "HETATM 4 C C1' . 5CM B 2 . ? 2 0 0 1 0 1 B 1",
+            "HETATM 5 C C1' . 5CM A 1 . ? 3 0 0 1 0 3 A 1",
+        ]
+        fields = [f"_atom_site.{column}" for column in columns]
+        cif = StringIO("\n".join(["data_example", "loop_", *fields, *rows, "#"]))
+        model = reformat_type(MMCIFParser(QUIET=True).get_structure("example", cif))
+        self.assertEqual(list(model.child_dict), ["A"])
+        self.assertEqual((model["A"].sequence, model["A"].type), ("CC", "na"))
+        residue = model["A"][2]
+        self.assertEqual(residue.resname, "5CM")
+        self.assertIn("C5M", residue)
 
     def test_cli_keeps_integer_candidate_ids_when_a_prediction_is_missing(self):
         with TemporaryDirectory() as temporary:
