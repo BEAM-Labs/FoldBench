@@ -1,12 +1,13 @@
 import json
 from importlib import import_module
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from evaluation.eval_by_dockqv2 import process_single_case
-from evaluation.eval_by_ost import get_ligand_value, get_structure_value, ost_detail_path
+from evaluation.eval_by_ost import evaluate_structure, get_ligand_value, get_structure_value, ost_detail_path
 
 
 class V11ScoringTest(unittest.TestCase):
@@ -61,3 +62,24 @@ class V11ScoringTest(unittest.TestCase):
                 scorer.return_value = None
                 process_single_case(args, require_assembly_map=True)
                 self.assertEqual(scorer.call_args.kwargs["chain_mapping"], {"A": "X", "F": "Y"})
+
+    def test_interface_metrics_survive_a_failure_in_rigid_scores(self):
+        ost_module = import_module("evaluation.eval_by_ost")
+        with TemporaryDirectory() as temporary:
+            output = Path(temporary) / "detail.json"
+            def score(command, **kwargs):
+                if "--rigid-scores" in command:
+                    return subprocess.CompletedProcess(command, 1)
+                self.assertIn("--dockq", command)
+                self.assertIn("--lddt", command)
+                output.write_text(json.dumps({
+                    "status": "SUCCESS", "dockq_interfaces": [["A", "B", "A", "B"]],
+                    "dockq": [0.772], "lddt": 0.911,
+                }))
+                return subprocess.CompletedProcess(command, 0)
+            with patch.object(ost_module, "ost_command", return_value=["ost", "compare-structures"]):
+                with patch.object(ost_module.subprocess, "run", side_effect=score) as calls:
+                    self.assertEqual(evaluate_structure("model.cif", "ref.cif", output, mode="structure").returncode, 0)
+            self.assertEqual(calls.call_count, 2)
+            self.assertEqual(json.loads(output.read_text())["rigid_scores_status"], "unavailable")
+            self.assertEqual(get_structure_value(output, "A", "B")[0], 0.772)

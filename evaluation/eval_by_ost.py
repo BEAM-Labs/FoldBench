@@ -127,15 +127,28 @@ def evaluate_structure(pred, reference, outdir, mode="ligand", reference_chain=N
     """Calculate the requested metrics with the FoldBench 2.8.0 runtime."""
     command = ost_command(mode, actions_dir or Path(outdir).parent)
     command.extend(("-m", str(pred), "-r", str(reference), "-o", str(outdir), "--fault-tolerant"))
+    options = dict(check=False, capture_output=True, timeout=timeout)
     if mode == "ligand":
-        command.extend(("--lddt-pli", "--rmsd", "--full-results"))
+        return subprocess.run([*command, "--lddt-pli", "--rmsd", "--full-results"], **options)
+    command.extend(("--min-pep-length", "4", "--min-nuc-length", "4", "--lddt"))
+    if mode == "monomer":
+        command.extend(("--reference-chain", str(reference_chain)))
     else:
-        command.extend(("--min-pep-length", "4", "--min-nuc-length", "4", "--lddt", "--rigid-scores", "--tm-score"))
-        if mode == "monomer":
-            command.extend(("--reference-chain", str(reference_chain)))
-        else:
-            command.append("--dockq")
-    return subprocess.run(command, check=False, capture_output=True, timeout=timeout)
+        command.append("--dockq")
+    full = subprocess.run([*command, "--rigid-scores", "--tm-score"], **options)
+    if full.returncode == 0 or mode == "monomer":
+        return full
+
+    # US-align can fail even when an interface and its lDDT are evaluable.
+    # Retry with the same chain-mapping and interface options.
+    core = subprocess.run(command, **options)
+    if core.returncode == 0:
+        path = Path(outdir)
+        with path.open() as handle:
+            data = json.load(handle)
+        data["rigid_scores_status"] = "unavailable"
+        path.write_text(json.dumps(data))
+    return core
 
 
 def ost_detail_path(row, detail_path, mode):
