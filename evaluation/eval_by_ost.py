@@ -36,8 +36,7 @@ OST_COMPARE_STRUCTURE = r"""
 """
 
 def get_structure_value(output_path,native_chain_id_1,native_chain_id_2):
-
-    # Load the CSV file
+    """Read interface metrics for the requested reference chains."""
     dockq = None
     irmsd = None
     lrmsd = None
@@ -51,12 +50,14 @@ def get_structure_value(output_path,native_chain_id_1,native_chain_id_2):
             data = json.load(f)
         
 
-        for i,interface in enumerate(data['dockq_interfaces']):
-            if native_chain_id_1 in interface and native_chain_id_2 in interface:
+        reference_pair = {native_chain_id_1, native_chain_id_2}
+        for i, interface in enumerate(data['dockq_interfaces']):
+            # OpenStructure lists the reference chains before the mapped model chains.
+            if len(interface) >= 2 and set(interface[:2]) == reference_pair:
                 dockq = data['dockq'][i]
                 irmsd = data['irmsd'][i]
                 lrmsd = data['lrmsd'][i]
-                # breakpoint()
+                break
         len_dockq = len(data['dockq'])
         lddt = data['lddt']
         tm_score = data['tm_score']
