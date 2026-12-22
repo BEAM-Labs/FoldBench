@@ -197,6 +197,22 @@ To evaluate more structures in FoldBench, you'll need to follow these steps:
 * **Modify `prediction_reference.csv`:** After preparing your data, you'll need to adjust the `./outputs/evaluation/{algorithm_name}/prediction_reference.csv` file to specify the model's ranking scores and the paths to the predicted structures. Please refer to the **[Integrating a New Model into FoldBench](./algorithms/README.md)**.
 
 
+## Running the evaluation tests
+
+FoldBench CI checks the shell scripts and runs the CPU regression suite on
+pull requests and pushes to `main` and `ci/**`. To run the tests locally
+in a fresh Python 3.9 environment on Linux, use
+
+```bash
+python -m pip install -r tests/requirements.txt
+python -m unittest discover -s tests -v
+```
+
+The launcher test recomputes DockQ from the bundled 8E3R coordinates using
+the saved OpenStructure chain mapping. A missing target checks both
+success-rate denominators. The suite requires no GPU, model weights or
+OpenStructure installation. It does not test fresh OpenStructure scoring.
+
 ## ✨ Integrating a New Model into FoldBench
 
 We enthusiastically welcome community submissions!

@@ -1,0 +1,8 @@
+# Python 3.9 CPU tests. Cached OpenStructure output is included in examples/.
+biopython==1.85
+networkx==3.2.1
+numpy==2.0.2
+pandas==2.3.3
+parallelbar==2.5
+scipy==1.13.1
+tqdm==4.67.1
