@@ -175,10 +175,52 @@ class EvaluationFollowupTest(unittest.TestCase):
             alias = metric.replace("_", "-")
             self.assertEqual(calculate_score_avg(scores.rename(columns={metric: alias}), alias, "best"), expected)
 
-    def test_unscored_top_ranked_and_missing_target_stay_in_denominator(self):
+    def test_success_rate_denominators_use_assessable_targets_after_selection(self):
         scores = pd.DataFrame({
-            "pdb_id": ["a", "a", "b", "c"], "ranking_score": [0.9, 0.8, 0.8, float("nan")],
-            "dockq_score": [float("nan"), 0.9, 0.8, float("nan")],
+            "pdb_id": ["a", "a", "b", "c", "d"],
+            "ranking_score": [0.9, 0.8, 0.8, 0.7, float("nan")],
+            "dockq_score": [float("nan"), 0.9, 0.8, 0.1, float("nan")],
         })
-        self.assertAlmostEqual(calculate_success_rate(scores, "dockq_score", "rank", 3), 100 / 3)
-        self.assertAlmostEqual(calculate_success_rate(scores, "dockq_score", "best", 3), 200 / 3)
+        self.assertEqual(calculate_success_rate(scores, "dockq_score", "rank", 5), 50)
+        self.assertAlmostEqual(calculate_success_rate(scores, "dockq_score", "best", 5), 200 / 3)
+        self.assertEqual(calculate_success_rate(scores, "dockq_score", "rank", 5, denominator="all-targets"), 20)
+        self.assertEqual(calculate_success_rate(scores, "dockq_score", "best", 5, denominator="all-targets"), 40)
+
+    def test_summary_cli_applies_denominator_to_dockq_and_joint_ligand_scores(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            targets = root / "targets"
+            targets.mkdir()
+            evaluation = root / "evaluation"
+            raw = evaluation / "Protenix" / "raw"
+            raw.mkdir(parents=True)
+            task_pairs = pd.DataFrame({
+                "pdb_id": ["a", "b", "c", "d"],
+                "interface_chain_id_1": ["A"] * 4,
+                "interface_chain_id_2": ["B"] * 4,
+            })
+            scores = task_pairs.iloc[[0, 0, 1, 2]].reset_index(drop=True)
+            scores["ranking_score"] = [0.9, 0.8, 0.7, 0.6]
+            tables = {
+                "interface_protein_protein": scores.assign(
+                    dockq_score=[float("nan"), 0.9, 0.8, 0.1],
+                    irmsd=1.0, lrmsd=1.0, lddt=0.8,
+                ),
+                "interface_protein_ligand": scores.assign(
+                    ligand_success=[float("nan"), 1, 1, 0],
+                    **{"lddt-lp": 0.8, "lddt-pli": 0.9},
+                ),
+            }
+            for task, table in tables.items():
+                task_pairs.to_csv(targets / f"{task}.csv", index=False)
+                table.to_csv(raw / f"{task}_ost.csv", index=False)
+            for options, rate in (([], 50), (["--success-denominator", "all-targets"], 25)):
+                summary = root / "summary.csv"
+                subprocess.run(
+                    [sys.executable, "-B", "task_score_summary.py", "--target_dir", str(targets),
+                     "--evaluation_dir", str(evaluation), "--output_path", str(summary), *options],
+                    cwd=ROOT, check=True, capture_output=True,
+                )
+                result = pd.read_csv(summary).set_index(["target", "metric"])
+                self.assertEqual(result.loc[("interface_protein_protein", "dockq_score_success_rate"), "Protenix"], rate)
+                self.assertEqual(result.loc[("interface_protein_ligand", "rmsd_lddt-pli_success_rate"), "Protenix"], rate)

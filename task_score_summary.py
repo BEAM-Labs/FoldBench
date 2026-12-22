@@ -3,8 +3,11 @@ import os
 import glob
 import argparse
 
+import numpy as np
+
 metric_max = ['dockq_score','lddt-lp','lddt-pli','gdt-ts','gdt_ts','tm-score','tm_score','lddt']
 metric_min = ['irmsd','lrmsd','rmsd']
+SUCCESS_DENOMINATORS = ("scored", "all-targets")
 
 target_metrics_summary = {}
 target_metrics_summary['interface_protein_ligand'] = {'rmsd_lddt-pli_success_rate': [], 'lddt-lp': [], 'lddt-pli': []}
@@ -64,36 +67,50 @@ def get_best_rows(df, metric, metric_type):
         return df.loc[values.idxmin()]
     raise ValueError(f"Unknown metric {metric!r}")
 
-def calculate_success_rate(df, metric, metric_type, expected_targets=None):
-    """Measure success over the requested benchmark targets."""
+def calculate_success_rate(df, metric, metric_type, expected_targets=None, *, denominator="scored"):
+    """Measure interface success over scored targets or all requested targets."""
+    if denominator not in SUCCESS_DENOMINATORS:
+        raise ValueError(f"Unknown success-rate denominator {denominator!r}")
     target_columns = ['pdb_id']
     if {'interface_chain_id_1', 'interface_chain_id_2'} <= set(df.columns):
         target_columns.extend(('interface_chain_id_1', 'interface_chain_id_2'))
-    if expected_targets is None:
-        expected_targets = len(df[target_columns].drop_duplicates())
-    if not expected_targets:
-        return float('nan')
 
     if metric == 'rmsd_lddt-pli' and 'ligand_success' in df:
+        scored = df['ligand_success'].isin((0, 1))
         score = df['ligand_success'].eq(1)
     elif metric == 'rmsd_lddt-pli':
-        score = df['rmsd'].lt(2.0) & df['lddt-pli'].gt(0.8)
-    elif metric == 'dockq_score':
-        score = df[metric].ge(0.23)
-    elif metric == 'rmsd':
-        score = df[metric].lt(2.0)
+        rmsd = pd.to_numeric(df['rmsd'])
+        lddt_pli = pd.to_numeric(df['lddt-pli'])
+        scored = np.isfinite(rmsd) & np.isfinite(lddt_pli)
+        score = rmsd.lt(2.0) & lddt_pli.gt(0.8)
+    elif metric in ('dockq_score', 'rmsd'):
+        values = pd.to_numeric(df[metric])
+        scored = np.isfinite(values)
+        score = values.ge(0.23) if metric == 'dockq_score' else values.lt(2.0)
     else:
         raise ValueError(f"Unknown success metric {metric!r}")
 
+    scored = scored.fillna(False)
+    score = (scored & score).fillna(False)
     if metric_type == 'rank':
-        successes = score.loc[get_best_rows(df, metric, metric_type).index].sum()
+        selected = get_best_rows(df, metric, metric_type).index
+        successes = score.loc[selected].sum()
+        scored_targets = scored.loc[selected].sum()
     elif metric == 'rmsd_lddt-pli' and 'ligand_success' not in df:
         # Preserve the legacy minimum-RMSD selection for pre-pose-aware score files.
-        eligible = df[df['rmsd'].notna() & df['lddt-pli'].notna()]
-        successes = score.loc[get_best_rows(eligible, 'rmsd', metric_type).index].sum()
+        selected = get_best_rows(df.loc[scored], 'rmsd', metric_type).index
+        successes = score.loc[selected].sum()
+        scored_targets = len(selected)
     else:
-        successes = df.assign(success=score).groupby(target_columns)['success'].any().sum()
-    return 100 * successes / expected_targets
+        per_target = df.assign(success=score, scored=scored).groupby(target_columns)[['success', 'scored']].any()
+        successes = per_target['success'].sum()
+        scored_targets = per_target['scored'].sum()
+
+    if denominator == 'scored':
+        total = scored_targets
+    else:
+        total = expected_targets if expected_targets is not None else len(df[target_columns].drop_duplicates())
+    return 100 * successes / total if total else float('nan')
 
 
 def calculate_score_avg(df, metric, metric_type):
@@ -114,7 +131,8 @@ def calculate_score_avg(df, metric, metric_type):
         
     return avg_score
 
-def process_csv_files(evaluation_dir,target_dir,output_path,models,targets,metric_type):
+def process_csv_files(evaluation_dir, target_dir, output_path, models, targets, metric_type, *,
+                      success_denominator="scored"):
 
     results = {}
     
@@ -142,6 +160,7 @@ def process_csv_files(evaluation_dir,target_dir,output_path,models,targets,metri
             result_df = find_overlap_sample(result_df,target_df)
 
             results[model][target] = {}
+            success_options = {"expected_targets": len(target_df), "denominator": success_denominator}
 
             # Process pp interface: dockq success_rate,irmsd,lrmsd,lddt
             if target in ["interface_protein_protein", "interface_protein_peptide", "interface_antibody_antigen","interface_protein_dna", "interface_protein_rna"]:
@@ -155,17 +174,23 @@ def process_csv_files(evaluation_dir,target_dir,output_path,models,targets,metri
                         result_df_dockqv2 = pd.read_csv(result_path_dockqv2)
                         result_df_dockqv2 = change_column_name(result_df_dockqv2)
                         result_df_dockqv2 = find_overlap_sample(result_df_dockqv2,target_df)
-                        results[model][target]['dockq_score_success_rate']  = calculate_success_rate(result_df_dockqv2, 'dockq_score',metric_type, expected_targets=len(target_df))
+                        results[model][target]['dockq_score_success_rate'] = calculate_success_rate(
+                            result_df_dockqv2, 'dockq_score', metric_type, **success_options,
+                        )
                         results[model][target]['irmsd'] = calculate_score_avg(result_df_dockqv2, 'irmsd',metric_type)
                         results[model][target]['lrmsd'] = calculate_score_avg(result_df_dockqv2, 'lrmsd',metric_type)
                 else:
-                    results[model][target]['dockq_score_success_rate']  = calculate_success_rate(result_df, 'dockq_score',metric_type, expected_targets=len(target_df))
+                    results[model][target]['dockq_score_success_rate'] = calculate_success_rate(
+                        result_df, 'dockq_score', metric_type, **success_options,
+                    )
                     results[model][target]['irmsd'] = calculate_score_avg(result_df, 'irmsd',metric_type)
                     results[model][target]['lrmsd'] = calculate_score_avg(result_df, 'lrmsd',metric_type)
 
             # Process pl interface: rmsd_lddt-pli success_rate,lddt-lp,lddt-pli
             elif target in ["interface_protein_ligand"]:
-                results[model][target]['rmsd_lddt-pli_success_rate'] = calculate_success_rate(result_df, 'rmsd_lddt-pli',metric_type, expected_targets=len(target_df))
+                results[model][target]['rmsd_lddt-pli_success_rate'] = calculate_success_rate(
+                    result_df, 'rmsd_lddt-pli', metric_type, **success_options,
+                )
                 results[model][target]['lddt-lp'] = calculate_score_avg(result_df, 'lddt-lp',metric_type)
                 results[model][target]['lddt-pli'] = calculate_score_avg(result_df, 'lddt-pli',metric_type)
 
@@ -207,6 +232,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--metric_type", choices=("rank", "best"), default="rank",
     )
+    parser.add_argument(
+        "--success-denominator", choices=SUCCESS_DENOMINATORS, default="scored",
+        help="Denominator for interface success rates (default: scored targets).",
+    )
     args = parser.parse_args()
     targets = args.targets or [
         task for task in target_metrics_summary
@@ -220,7 +249,7 @@ if __name__ == "__main__":
             parser.error(f"Target CSV does not exist: {path}")
     results = process_csv_files(
         args.evaluation_dir, args.target_dir, args.output_path,
-        args.algorithm_names, targets, args.metric_type,
+        args.algorithm_names, targets, args.metric_type, success_denominator=args.success_denominator,
     )
 
     rows = []

@@ -2,15 +2,18 @@
 set -euo pipefail
 
 recalculate=false
-while getopts ":r" option; do
+success_denominator=scored
+usage="Usage: ./run.sh [-r] [-d scored|all-targets] [algorithm] [gpu_id]"
+while getopts ":rd:" option; do
     case "$option" in
         r) recalculate=true ;;
-        *) echo "Usage: ./run.sh [-r] [algorithm] [gpu_id]" >&2; exit 2 ;;
+        d) success_denominator="$OPTARG" ;;
+        *) echo "$usage" >&2; exit 2 ;;
     esac
 done
 shift "$((OPTIND - 1))"
-if (( $# > 2 )); then
-    echo "Usage: ./run.sh [-r] [algorithm] [gpu_id]" >&2
+if (( $# > 2 )) || [[ "$success_denominator" != scored && "$success_denominator" != all-targets ]]; then
+    echo "$usage" >&2
     exit 2
 fi
 algorithm="${1:-}"
@@ -78,4 +81,5 @@ if (( ${#models[@]} == 0 )); then
     exit 1
 fi
 python task_score_summary.py --evaluation_dir "$evaluation_root" --target_dir "$targets_dir" \
-    --algorithm_names "${models[@]}" --output_path "$output_root/summary_table.csv"
+    --algorithm_names "${models[@]}" --output_path "$output_root/summary_table.csv" \
+    --success-denominator "$success_denominator"

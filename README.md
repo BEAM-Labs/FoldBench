@@ -131,11 +131,13 @@ environment and the system `patch` command. If needed, set `FOLDBENCH_OST`
 to the installed 2.8.0 executable. The evaluator checks the version and
 the original action checksums before preparing the patched actions.
 
-Top-ranked rates use the original first choice and keep the requested
-targets in the denominator. Ligand success requires both cutoffs on one
-reference–prediction pair. Protein–nucleic-acid DockQ uses the OpenStructure
-assembly correspondence, and monomer scores use the chain named in the
-target table.
+Interface success rates default to scored targets. In top-ranked mode, the
+evaluator selects the highest-ranking prediction before checking whether it
+has a score. Pass `--success-denominator all-targets` to
+`task_score_summary.py` to use every target in the selected task tables.
+Ligand success requires both cutoffs on one reference–prediction pair.
+Protein–nucleic-acid DockQ uses the OpenStructure assembly correspondence,
+and monomer scores use the chain named in the target table.
 
 For 8RPX, the scorer derives the shared A conformation of DNA chains F and G
 from the original FoldBench assembly and retains the modified DNA base 5CM
@@ -171,8 +173,10 @@ Pass the same `--targets` list to both commands to evaluate a subset.
 After activating the evaluation environment, `./run.sh Protenix 0` runs
 inference when a prediction manifest is missing and evaluates the resulting
 predictions. It reuses an existing manifest and writes the summary to
-`examples/outputs/summary_table.csv`. Use `./run.sh -r Protenix 0` to regenerate
-that model's predictions and scores. Set `AF3_INPUT_JSON`, `TARGETS_DIR`,
+`examples/outputs/summary_table.csv`. Use `./run.sh -d all-targets Protenix 0`
+to include all targets in the success-rate denominator. Use
+`./run.sh -r Protenix 0` to regenerate that model's predictions and scores.
+Set `AF3_INPUT_JSON`, `TARGETS_DIR`,
 `GROUND_TRUTH_DIR` and `FOLDBENCH_OUTPUT_DIR` to use a custom dataset.
 Use a fresh output directory when changing the reference files or rescoring
 replacement coordinates, since saved OpenStructure details are keyed by
