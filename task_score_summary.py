@@ -26,40 +26,25 @@ def change_column_name(df):
         df.rename(columns={'native_chain_id_1': 'interface_chain_id_1', 'native_chain_id_2': 'interface_chain_id_2'}, inplace=True)
     return df
 
+def target_key_columns(columns):
+    if {'interface_chain_id_1', 'interface_chain_id_2'} <= set(columns):
+        return ['pdb_id', 'interface_chain_id_1', 'interface_chain_id_2']
+    if 'chain_id' in columns:
+        return ['pdb_id', 'chain_id']
+    return ['pdb_id']
+
+
 def find_overlap_sample(df, ref_df):
+    keys = target_key_columns(df.columns.intersection(ref_df.columns))
+    predictions = pd.MultiIndex.from_frame(df[keys])
+    targets = pd.MultiIndex.from_frame(ref_df[keys])
+    return df.loc[predictions.isin(targets)]
 
-    if 'interface_chain_id_1' in df.columns and 'interface_chain_id_2' in df.columns:
-        df_tuples = list(zip(df['pdb_id'], 
-                        df['interface_chain_id_1'], 
-                        df['interface_chain_id_2']))
-
-
-        ref_df_tuples = list(zip(ref_df['pdb_id'], 
-                                ref_df['interface_chain_id_1'], 
-                                ref_df['interface_chain_id_2']))
-    else:
-        df_tuples = list(zip(df['pdb_id']))
-        ref_df_tuples = list(zip(ref_df['pdb_id']))
-
-    
-
-    common_tuples = set(df_tuples).intersection(set(ref_df_tuples))
-
-
-    if 'interface_chain_id_1' in df.columns and 'interface_chain_id_2' in df.columns:
-        mask = [tuple(row) in common_tuples for row in df[['pdb_id', 'interface_chain_id_1', 'interface_chain_id_2']].values]
-    else:
-        mask = [tuple(row) in common_tuples for row in df[['pdb_id']].values]
-
-    
-    return df.loc[mask]
 
 # Get best prediction for each target
 def get_best_rows(df, metric, metric_type):
     column = "ranking_score" if metric_type == "rank" else metric
-    keys = ["pdb_id"]
-    if {"interface_chain_id_1", "interface_chain_id_2"} <= set(df.columns):
-        keys.extend(("interface_chain_id_1", "interface_chain_id_2"))
+    keys = target_key_columns(df.columns)
     values = df.dropna(subset=[column]).groupby(keys, sort=False)[column]
     if metric_type == "rank" or metric in metric_max:
         return df.loc[values.idxmax()]
@@ -71,9 +56,7 @@ def calculate_success_rate(df, metric, metric_type, expected_targets=None, *, de
     """Measure interface success over scored targets or all requested targets."""
     if denominator not in SUCCESS_DENOMINATORS:
         raise ValueError(f"Unknown success-rate denominator {denominator!r}")
-    target_columns = ['pdb_id']
-    if {'interface_chain_id_1', 'interface_chain_id_2'} <= set(df.columns):
-        target_columns.extend(('interface_chain_id_1', 'interface_chain_id_2'))
+    target_columns = target_key_columns(df.columns)
 
     if metric == 'rmsd_lddt-pli' and 'ligand_success' in df:
         scored = df['ligand_success'].isin((0, 1))

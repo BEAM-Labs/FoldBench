@@ -13,7 +13,7 @@ import pandas as pd
 
 from evaluation.DockQv2.parsers import MMCIFParser
 from evaluation.eval_by_dockqv2 import process_single_case, reformat_type
-from task_score_summary import calculate_score_avg, calculate_success_rate
+from task_score_summary import calculate_score_avg, calculate_success_rate, find_overlap_sample
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -174,6 +174,20 @@ class EvaluationFollowupTest(unittest.TestCase):
             self.assertEqual(calculate_score_avg(scores, metric, "best"), expected)
             alias = metric.replace("_", "-")
             self.assertEqual(calculate_score_avg(scores.rename(columns={metric: alias}), alias, "best"), expected)
+
+    def test_monomer_summary_treats_chains_within_one_assembly_as_separate_targets(self):
+        scores = pd.DataFrame({
+            "pdb_id": ["assembly"] * 4,
+            "chain_id": ["A", "A", "B", "B"],
+            "ranking_score": [0.9, 0.8, 0.9, 0.8],
+            "lddt": [0.2, 0.6, 0.9, 0.8],
+        })
+        reference = pd.DataFrame({"pdb_id": ["assembly"], "chain_id": ["B"]})
+        selected = find_overlap_sample(scores, reference)
+        self.assertEqual(selected.chain_id.tolist(), ["B", "B"])
+        self.assertAlmostEqual(calculate_score_avg(scores, "lddt", "rank"), 0.55)
+        self.assertAlmostEqual(calculate_score_avg(scores, "lddt", "best"), 0.75)
+        self.assertAlmostEqual(calculate_score_avg(selected, "lddt", "rank"), 0.9)
 
     def test_success_rate_denominators_use_assessable_targets_after_selection(self):
         scores = pd.DataFrame({
